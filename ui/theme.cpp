@@ -1,5 +1,7 @@
 #include "theme.h"
+#include "fontdata.h"
 
+#include <QByteArray>
 #include <QFontDatabase>
 #include <QStringList>
 
@@ -22,6 +24,16 @@ QString pickFamily(std::initializer_list<QString> candidates)
 
 namespace theme {
 
+// Registers the bundled Plex faces. Call before the first font lookup: some
+// distributions' fallback fonts (variable Noto Sans with Qt 6.8, issue #16) render
+// regular text squeezed.
+void loadFonts()
+{
+    for (int i = 0; i < kEmbeddedFontCount; ++i)
+        QFontDatabase::addApplicationFontFromData(QByteArray::fromRawData(
+            reinterpret_cast<const char *>(kEmbeddedFonts[i].data), int(kEmbeddedFonts[i].size)));
+}
+
 // Picked once. The plot calls monoFamily() on every paint, and
 // QFontDatabase::families() builds the whole family list each time.
 QString monoFamily()
@@ -29,7 +41,10 @@ QString monoFamily()
     static const QString family =
         pickFamily({QStringLiteral("IBM Plex Mono"), QStringLiteral("Cascadia Mono"),
                     QStringLiteral("Consolas"), QStringLiteral("Menlo")});
-    return family;
+    if (!family.isEmpty())
+        return family;
+    static const QString fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+    return fixed;
 }
 
 QFont sansFont()

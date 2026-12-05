@@ -234,3 +234,6 @@ OpenOSC, the firmware that makes all of this possible, is by
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The app bundles the IBM Plex Sans and IBM Plex Mono fonts (Copyright 2017 IBM Corp.,
+SIL Open Font License 1.1, see [fonts/IBM-Plex-OFL.txt](fonts/IBM-Plex-OFL.txt)).

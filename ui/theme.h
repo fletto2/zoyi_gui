@@ -8,6 +8,7 @@
 // family stacks with installed-family detection.
 namespace theme {
 
+void loadFonts();      // the bundled IBM Plex faces; call once before any font lookup
 QFont sansFont();      // IBM Plex Sans -> Segoe UI
 QFont monoFont();      // IBM Plex Mono -> Cascadia Mono -> Consolas
 QString monoFamily();

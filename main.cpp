@@ -152,6 +152,7 @@ int main(int argc, char **argv)
     // Fusion renders every QSS rule; the native Windows and macOS styles fight them.
     QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
     QApplication::setPalette(darkPalette());
+    theme::loadFonts();
     QApplication::setFont(theme::sansFont());
     app.setStyleSheet(theme::stylesheet());
 
