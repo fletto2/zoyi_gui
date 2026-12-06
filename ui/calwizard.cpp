@@ -624,7 +624,9 @@ void CalWizard::onFrame(const WaveFrame &f)
         const ChannelFrame &ch = f.ch[c];
         if (!ch.valid || ch.count <= 0)
             return void(m_miss = tr("CH%1 has no data").arg(c + 1));
-        if (std::abs(ch.vdiv - w.scal) > 0.03 * w.scal)
+        // The frame's V/div comes from its volts per code, which carries the meter's gain calibration
+        // (5 % off on a real ZT703S, #18). Neighbouring ranges are at least 25 % apart.
+        if (std::abs(ch.vdiv - w.scal) > 0.10 * w.scal)
             return void(m_miss = tr("CH%1 is at %2 V/div, not %3").arg(c + 1).arg(ch.vdiv).arg(w.scal));
         if (std::abs(ch.offs - w.offs) > 0.5 * w.scal)
             return void(m_miss = tr("CH%1's position is %2 V, not %3").arg(c + 1).arg(ch.offs).arg(w.offs));
