@@ -26,11 +26,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace {
 // The firmware's ranges at the input (acquisition/ranges.hpp), mV/div.
 constexpr double kMv[] = {20, 40, 50, 100, 200, 500, 1000, 2000, 2500, 5000, 10000};
 constexpr int kRanges = int(sizeof kMv / sizeof kMv[0]);
+// True if a frame's V/div (probe ratio divided out) lies in range r's band: halfway, on a log scale, to its
+// neighbours. The frame's value carries the meter's gain calibration (5 % off on a real ZT703S, #18).
+bool inRange(double vdiv, int r)
+{
+    const double v = vdiv * 1000, m = kMv[r];
+    const double below = r > 0 ? kMv[r - 1] : m * m / kMv[r + 1];
+    const double above = r + 1 < kRanges ? kMv[r + 1] : m * m / kMv[r - 1];
+    return v >= std::sqrt(below * m) && v < std::sqrt(m * above);
+}
+
 constexpr int kPos[] = {-3, 0, 3}; // zero check positions, divisions (meter: 20/80/140 of 160)
 constexpr int kTagShot = CalWizard::kTagFirst, kTagIntl = CalWizard::kTagFirst + 1,
               kTagIntlState = CalWizard::kTagFirst + 2, kTagIntlCheck = CalWizard::kTagFirst + 3,
@@ -607,7 +618,6 @@ void CalWizard::onFrame(const WaveFrame &f)
     m_running = f.running;
     if (!m_busy || !m_done || m_since.elapsed() < 300)
         return;
-    // The frame must show the requested settings. A software zero moves the frame's offset by a few codes.
     // The frame must show the requested settings; m_miss keeps the reason for the timeout message.
     if (!f.running)
         return void(m_miss = tr("the scope is stopped"));
@@ -624,9 +634,10 @@ void CalWizard::onFrame(const WaveFrame &f)
         const ChannelFrame &ch = f.ch[c];
         if (!ch.valid || ch.count <= 0)
             return void(m_miss = tr("CH%1 has no data").arg(c + 1));
-        // The frame's V/div comes from its volts per code, which carries the meter's gain calibration
-        // (5 % off on a real ZT703S, #18). Neighbouring ranges are at least 25 % apart.
-        if (std::abs(ch.vdiv - w.scal) > 0.10 * w.scal)
+        const int range = int(std::find_if(std::begin(kMv), std::end(kMv),
+                                           [&](double mv) { return std::abs(mv * w.prob / 1000 - w.scal) < 1e-3 * w.scal; })
+                              - std::begin(kMv));
+        if (range == kRanges ? std::abs(ch.vdiv - w.scal) > 0.1 * w.scal : !inRange(ch.vdiv / w.prob, range))
             return void(m_miss = tr("CH%1 is at %2 V/div, not %3").arg(c + 1).arg(ch.vdiv).arg(w.scal));
         if (std::abs(ch.offs - w.offs) > 0.5 * w.scal)
             return void(m_miss = tr("CH%1's position is %2 V, not %3").arg(c + 1).arg(ch.offs).arg(w.offs));
