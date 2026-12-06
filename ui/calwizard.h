@@ -173,6 +173,8 @@ private:
     Setup m_want;
     Done m_done;
     int m_frames = 0, m_skip = 0;
+    QString m_miss;     // why the last frame didn't match the requested settings
+    QString m_zeroFail; // the zero sweep's first failure
     Stats m_acc;
     QElapsedTimer m_since;
     QVector<std::function<void()>> m_queue; // sweep points left

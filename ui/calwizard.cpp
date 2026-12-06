@@ -546,6 +546,7 @@ void CalWizard::measure(const Setup &s, int frames, Done done)
     m_done = std::move(done);
     m_frames = frames;
     m_skip = 1; // the first matching frame may straddle the change
+    m_miss = tr("no frame came from the meter");
     m_acc = Stats();
     m_intlActive = false;
     m_intlAsked.invalidate();
@@ -607,17 +608,29 @@ void CalWizard::onFrame(const WaveFrame &f)
     if (!m_busy || !m_done || m_since.elapsed() < 300)
         return;
     // The frame must show the requested settings. A software zero moves the frame's offset by a few codes.
-    bool match = f.settled && f.running && (!m_want.intl || m_intlActive) && std::abs(f.scal - m_want.tscal) <= 0.02 * m_want.tscal;
-    for (int c = 0; c < 2 && match; ++c) {
+    // The frame must show the requested settings; m_miss keeps the reason for the timeout message.
+    if (!f.running)
+        return void(m_miss = tr("the scope is stopped"));
+    if (!f.settled)
+        return void(m_miss = tr("the frames are not settled"));
+    if (m_want.intl && !m_intlActive)
+        return void(m_miss = tr("interleave is not active"));
+    if (std::abs(f.scal - m_want.tscal) > 0.02 * m_want.tscal)
+        return void(m_miss = tr("the timebase is %1 s/div, not %2").arg(f.scal).arg(m_want.tscal));
+    for (int c = 0; c < 2; ++c) {
         const Chan &w = m_want.ch[c];
         if (!w.on)
             continue;
         const ChannelFrame &ch = f.ch[c];
-        match = ch.valid && ch.count > 0 && std::abs(ch.vdiv - w.scal) <= 0.03 * w.scal &&
-                std::abs(ch.offs - w.offs) <= 0.5 * w.scal && (!m_want.raw || c != 0 || ch.stride == 1);
+        if (!ch.valid || ch.count <= 0)
+            return void(m_miss = tr("CH%1 has no data").arg(c + 1));
+        if (std::abs(ch.vdiv - w.scal) > 0.03 * w.scal)
+            return void(m_miss = tr("CH%1 is at %2 V/div, not %3").arg(c + 1).arg(ch.vdiv).arg(w.scal));
+        if (std::abs(ch.offs - w.offs) > 0.5 * w.scal)
+            return void(m_miss = tr("CH%1's position is %2 V, not %3").arg(c + 1).arg(ch.offs).arg(w.offs));
+        if (m_want.raw && c == 0 && ch.stride != 1)
+            return void(m_miss = tr("CH1 frames are decimated"));
     }
-    if (!match)
-        return; // tick() re-sends and times out
     if (m_skip > 0) {
         --m_skip;
         return;
@@ -684,6 +697,7 @@ void CalWizard::zeroSweep(bool after)
     auto &rows = m_zero[after ? 1 : 0];
     rows.clear();
     m_queue.clear();
+    m_zeroFail.clear();
     for (int r = 0; r < kRanges; ++r)
         for (int p : kPos) {
             m_queue.push_back([this, r, p, after] {
@@ -703,8 +717,12 @@ void CalWizard::zeroSweep(bool after)
                     for (int c = 0; c < 2 && ok; ++c)
                         row.codes[c] = st.yinc[c] > 0 ? st.mean(c) / st.yinc[c] : qQNaN();
                     m_zero[after ? 1 : 0].push_back(row);
-                    if (!ok)
-                        m_status->setText(tr("%1 at %2: %3").arg(rangeText(kMv[r])).arg(p).arg(why));
+                    if (!ok) {
+                        const QString at = tr("%1 at %2 div: %3").arg(rangeText(kMv[r])).arg(p).arg(why);
+                        m_status->setText(at);
+                        if (m_zeroFail.isEmpty())
+                            m_zeroFail = at;
+                    }
                     if (!m_queue.isEmpty())
                         return measureNext();
                     // Table: before and after side by side.
@@ -732,9 +750,17 @@ void CalWizard::zeroSweep(bool after)
                     m_table->resizeColumnsToContents();
                     m_table->setVisible(true);
                     const int w = after ? 1 : 0;
-                    finishStep(tr("Largest zero error: CH1 %1 codes, CH2 %2 codes (%3).")
-                                   .arg(worst[w][0], 0, 'f', 2).arg(worst[w][1], 0, 'f', 2)
-                                   .arg(after ? tr("after") : tr("before")));
+                    const auto &mine = after ? a : b;
+                    const bool any = std::any_of(mine.begin(), mine.end(), [](const ZeroRow &z) {
+                        return std::isfinite(z.codes[0]) || std::isfinite(z.codes[1]); });
+                    if (!any)
+                        return fail(tr("Nothing was measured. First failure: %1").arg(m_zeroFail));
+                    QString result = tr("Largest zero error: CH1 %1 codes, CH2 %2 codes (%3).")
+                                         .arg(worst[w][0], 0, 'f', 2).arg(worst[w][1], 0, 'f', 2)
+                                         .arg(after ? tr("after") : tr("before"));
+                    if (!m_zeroFail.isEmpty()) // the failed rows show "--"
+                        result += QLatin1Char(' ') + tr("Some rows failed, the first: %1").arg(m_zeroFail);
+                    finishStep(result);
                 });
             });
         }
@@ -900,7 +926,7 @@ void CalWizard::tick()
             Done d = std::move(m_done);
             m_done = nullptr;
             m_busy = !m_queue.isEmpty();
-            d(false, m_acc, tr("the meter did not take the settings within %1 s").arg(kTimeoutMs / 1000));
+            d(false, m_acc, tr("the meter did not take the settings within %1 s: %2").arg(kTimeoutMs / 1000).arg(m_miss));
         } else if (m_scope && m_stateKnown) {
             apply(m_want); // a set the app dropped (e.g. the timebase while stopped) goes again
         }

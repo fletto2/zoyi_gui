@@ -1673,7 +1673,12 @@ void MainWindow::sendManual()
     if (cmd.isEmpty())
         return;
     m_input->clear();
-    if (cmd.endsWith(QLatin1Char('?')))
+    // A query has '?' after its header, before any argument (WAV:MEAS? REC); a set command's reply
+    // would otherwise land on the next query.
+    bool query = false;
+    for (const QString &unit : cmd.split(QLatin1Char(';')))
+        query = query || unit.trimmed().section(QRegularExpression(QStringLiteral("\\s")), 0, 0).endsWith(QLatin1Char('?'));
+    if (query)
         emit wantQuery(cmd, ++m_cookie);
     else
         emit wantCommand(cmd, ++m_cookie);
