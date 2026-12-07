@@ -135,6 +135,9 @@ private:
     class QDockWidget *m_analysisDock = nullptr;
     class QAction *m_analysisAct = nullptr;
     bool m_analysisShown = false; // its dock on screen (not tabbed away)
+    class DecoderPanel *m_decoder = nullptr; // protocol decoder on the PC (bottom dock)
+    class QDockWidget *m_decoderDock = nullptr;
+    class QAction *m_decoderAct = nullptr;
     class MenuPanel *m_menus = nullptr; // the meter's menus over SCPI (right dock)
     class QDockWidget *m_menusDock = nullptr;
     class QAction *m_menusAct = nullptr;

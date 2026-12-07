@@ -40,7 +40,8 @@ SRCS := main.cpp $(wildcard core/*.cpp) $(wildcard ui/*.cpp)
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 
 MOC_HEADERS := $(if $(HAS_BT),core/bletransport.h) core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
-               ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h
+               ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h \
+               ui/decoderpanel.h
 MOC_OBJS    := $(patsubst %.h,$(BUILD)/moc_%.o,$(MOC_HEADERS))
 
 all: $(TARGET)
@@ -76,10 +77,20 @@ appimage: $(TARGET)
 	  -d $(CURDIR)/packaging/zoyi_gui.desktop -i $(CURDIR)/packaging/zoyi_gui.png \
 	  --plugin qt --output appimage
 
+# Unit tests of the protocol decoders: plain C++17, no Qt needed.
+DECODE_SRCS := $(wildcard core/decode*.cpp)
+TEST_SRCS   := $(wildcard tests/*.cpp)
+$(BUILD)/decode_test: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test: $(BUILD)/decode_test
+	$(BUILD)/decode_test
+
 clean:
 	rm -rf $(BUILD)
 
 .SECONDARY:
 -include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
 
-.PHONY: all appimage clean
+.PHONY: all appimage clean test

@@ -5,8 +5,13 @@
 #include <QPoint>
 #include <QTimer>
 #include <QWidget>
+#include <memory>
 
 #include "core/framepump.h"
+
+namespace dec {
+struct Result;
+}
 
 class QPainter;
 
@@ -95,6 +100,12 @@ public:
     void setXyAllowed(bool on) { m_xyAllowed = on; m_liveDirty = true; update(); } // false with one input (ZT702S)
     void resetPan() { m_runShift = 0.0; m_devLock = false; m_liveDirty = true; } // keep in sync with FramePump::start()
     int cursorMode() const { return m_curMode; }
+    // Protocol decoder results (DecoderPanel): a strip of labelled boxes along
+    // the bottom of the plot, only the events in view. nullptr clears it.
+    void setDecode(std::shared_ptr<const dec::Result> result, int channel);
+    // Shows [t0, t1] (trigger-relative s) with some room around it: the
+    // decoder table's selected event. Stopped records only.
+    void showSpan(double t0, double t1);
 
 signals:
     void cleanViewToggled(); // : context menu "Clean view" (F11)
@@ -243,6 +254,11 @@ private:
     int m_curDrag = -1;            // 0/1 time A/B, 2/3 level A/B
     int cursorAt(const QPoint &pos) const;
     void drawCursors(QPainter &p, const Grid &g);
+    void drawDecode(QPainter &p, const Grid &g); // decoder strip
+    std::shared_ptr<const dec::Result> m_decode;
+    int m_decodeCh = 0;
+    double m_decodeMaxLen = 0.0; // s, longest event: how far back a box can start and still show
+    double m_decodeMark0 = 0.0, m_decodeMark1 = -1.0; // selected event, s
     void drawReadout(QPainter &p, const Grid &g); // crosshair t / V box
     void emitCursors();
 };

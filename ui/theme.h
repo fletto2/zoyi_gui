@@ -19,6 +19,8 @@ QString stylesheet();  // the whole app theme; call once on the QApplication
 void setChannelsSwapped(bool on);
 bool channelsSwapped();
 QColor channelColor(int c);  // c: physical input 0/1
+QColor errorColor();         // error text and marks (the stylesheet's error red)
+QColor warnColor();          // partial / ambiguous / note marks
 int channelNumber(int c);    // 1 or 2 as on the meter's screen
 QString channelName(int c);  // "CH1" / "CH2"
 int physicalChannel(int d);  // display position 0/1 -> physical input
