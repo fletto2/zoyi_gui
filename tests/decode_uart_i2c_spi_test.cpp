@@ -5,9 +5,11 @@
 #include "core/decode_spi.h"
 #include "core/decode_uart.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <vector>
 
 using namespace dec;
 
@@ -57,7 +59,131 @@ TEST(digitize_hysteresis)
     CHECK(l.levelAt(9) == false);
     const Line inv = digitize(v, 10, 1.65f, 0.2f, true);
     CHECK(inv.initial);
-    CHECK(!inv.edges[0].high);
+    CHECK_EQ(inv.edges.size(), 2);
+    CHECK(!inv.edges.empty() && !inv.edges[0].high);
+}
+
+// ---- levels (the automatic threshold) ----
+// What the panel does with a line: levels, their middle, a tenth of the
+// swing as hysteresis.
+static Line autoDigitize(const std::vector<float> &v, float *threshold = nullptr)
+{
+    float lo = 0.0f, hi = 0.0f;
+    levels(v.data(), v.size(), lo, hi);
+    if (threshold)
+        *threshold = (lo + hi) / 2.0f;
+    return digitize(v.data(), v.size(), (lo + hi) / 2.0f, std::max(0.02f, 0.1f * (hi - lo)));
+}
+
+// A little noise on every point, the same on every run.
+static void addNoise(std::vector<float> &v, float volts)
+{
+    uint32_t x = 2463534242u;
+    for (float &p : v) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        p += volts * (float(x & 0xFFFF) / 32768.0f - 1.0f);
+    }
+}
+
+TEST(levels_of_plain_signals)
+{
+    float lo = 1.0f, hi = 1.0f;
+    levels(nullptr, 0, lo, hi);
+    CHECK_EQ(lo, 0.0f);
+    CHECK_EQ(hi, 0.0f);
+    const std::vector<float> flat(1000, 2.5f);
+    levels(flat.data(), flat.size(), lo, hi);
+    CHECK_EQ(lo, 2.5f);
+    CHECK_EQ(hi, 2.5f);
+    // A square wave with overshoot on every edge: the levels, not the peaks.
+    std::vector<float> sq;
+    for (int k = 0; k < 200; ++k) {
+        sq.push_back(-0.6f);
+        sq.insert(sq.end(), 49, 0.0f);
+        sq.push_back(4.1f);
+        sq.insert(sq.end(), 49, 3.3f);
+    }
+    levels(sq.data(), sq.size(), lo, hi);
+    CHECK_NEAR(lo, 0.0, 0.01);
+    CHECK_NEAR(hi, 3.3, 0.01);
+    // A sine: the threshold is its middle.
+    std::vector<float> sine(10000);
+    for (size_t i = 0; i < sine.size(); ++i)
+        sine[i] = 1.0f + 2.0f * float(std::sin(double(i) * 0.05));
+    levels(sine.data(), sine.size(), lo, hi);
+    CHECK_NEAR((lo + hi) / 2.0f, 1.0, 0.05);
+    CHECK(hi - lo > 2.0f);
+    // Not-a-number points are skipped.
+    std::vector<float> nan = {0.0f, 0.0f, std::nanf(""), 3.3f, 3.3f, 0.0f, 3.3f};
+    levels(nan.data(), nan.size(), lo, hi);
+    CHECK_NEAR(lo, 0.0, 0.01);
+    CHECK_NEAR(hi, 3.3, 0.01);
+}
+
+// One short burst in a long idle record: the line is low for 0.2% of it, or
+// 0.01% (one character), and the threshold must still sit between the levels.
+// (Percentiles of the whole record put both levels on the idle one.)
+TEST(levels_of_a_short_burst)
+{
+    const double dt = 1e-6;
+    for (const char *msg : {"Hello decoder burst!", "U"}) {
+        for (int points : {32768, 524288}) {
+            UartGen g(115200);
+            g.idle(1000);
+            for (const char *p = msg; *p; ++p)
+                g.ch(uint8_t(*p));
+            g.idle(10);
+            for (float noise : {0.0f, 0.03f}) {
+                std::vector<float> v = g.s.sample(dt, points * dt);
+                addNoise(v, noise);
+                float thr = 0.0f;
+                const Line l = autoDigitize(v, &thr);
+                CHECK_NEAR(thr, 1.65, 0.1);
+                Result r;
+                decodeUart(l, dt, UartOptions{}, r);
+                std::string got;
+                for (const Event &e : r.events)
+                    got += e.flags ? '?' : char(e.value);
+                CHECK(got == msg);
+            }
+        }
+    }
+    // The same for a line that idles low with rare high pulses (WS2812, IR).
+    std::vector<float> v(200000, 0.0f);
+    for (size_t i = 100000; i < 100040; ++i)
+        v[i] = 5.0f;
+    addNoise(v, 0.02f);
+    float lo = 0.0f, hi = 0.0f;
+    levels(v.data(), v.size(), lo, hi);
+    CHECK_NEAR(lo, 0.0, 0.02);
+    CHECK_NEAR(hi, 5.0, 0.02);
+}
+
+// A lone spike far outside the logic levels does not move the threshold out
+// of them; nor does the stride of the points matter (a clock that toggles
+// every sample).
+TEST(levels_with_spikes_and_fast_clocks)
+{
+    std::vector<float> v;
+    for (int k = 0; k < 2000; ++k) {
+        v.insert(v.end(), 60, 0.0f);
+        v.insert(v.end(), 60, 3.3f);
+    }
+    v[1234] = 25.0f;
+    v[77777] = -18.0f;
+    float lo = 0.0f, hi = 0.0f;
+    levels(v.data(), v.size(), lo, hi);
+    CHECK_NEAR(lo, 0.0, 0.05);
+    CHECK_NEAR(hi, 3.3, 0.05);
+    std::vector<float> fast(524288);
+    for (size_t i = 0; i < fast.size(); ++i)
+        fast[i] = i & 1 ? 3.3f : 0.0f;
+    levels(fast.data(), fast.size(), lo, hi);
+    CHECK_NEAR(lo, 0.0, 0.01);
+    CHECK_NEAR(hi, 3.3, 0.01);
+    CHECK_EQ(autoDigitize(fast).edges.size(), fast.size() - 1);
 }
 
 TEST(uart_text)
@@ -78,6 +204,8 @@ TEST(uart_text)
         CHECK(r.events[i].kind == uart::Data);
     }
     CHECK(r.notes.empty());
+    if (r.events.empty())
+        return;
     // The first start bit begins 3 bits in: at 26.04 us, sample 27.
     CHECK_EQ(r.events[0].start, 27);
     CHECK(r.textOf(r.events[0]).data == "0x48 'H'");
@@ -132,7 +260,7 @@ TEST(uart_starts_inside_traffic)
     }
     CHECK(got == want);
     CHECK_EQ(errors, 1); // the stop bit sent low
-    CHECK(r.events[0].flags & Ambiguous);
+    CHECK(!r.events.empty() && (r.events[0].flags & Ambiguous));
     CHECK(r.events.size() > 59 && (r.events[59].flags & FramingError));
 }
 
@@ -156,6 +284,8 @@ TEST(uart_parity_and_framing)
     Result r;
     decodeUart(digital(g.s, dt), dt, o, r);
     CHECK_EQ(r.events.size(), 4);
+    if (r.events.size() != 4)
+        return;
     CHECK_EQ(r.events[0].value, 'A');
     CHECK_EQ(r.events[0].flags, 0);
     CHECK_EQ(r.events[1].value, 'B');
@@ -181,6 +311,8 @@ TEST(uart_break_and_glitch)
     Result r;
     decodeUart(digital(g.s, dt), dt, UartOptions{}, r);
     CHECK_EQ(r.events.size(), 3);
+    if (r.events.size() != 3)
+        return;
     CHECK_EQ(r.events[0].value, 'x');
     CHECK(r.events[1].kind == uart::Break);
     CHECK_EQ(r.events[1].flags, 0);
@@ -210,6 +342,8 @@ TEST(uart_options_and_edges)
     const double total = g.s.t - 5.5 * g.bit; // stop 5.5 bits before its end
     decodeUart(digital(g.s, dt, total), dt, o, r);
     CHECK_EQ(r.events.size(), 3);
+    if (r.events.size() != 3)
+        return;
     CHECK_EQ(r.events[0].value, 0x1A5);
     CHECK_EQ(r.events[0].bits, 9);
     CHECK_EQ(r.events[1].value, 0x0FF);
@@ -446,4 +580,289 @@ TEST(spi_words_partial_and_mode_check)
     Result r2;
     decodeSpi(digital(h.clk, dt), digital(h.data, dt), dt, SpiOptions{}, r2);
     CHECK_EQ(r2.notes.size(), 1);
+}
+
+// ---- regressions ----
+// Two lines built sample by sample: transitions land on exact samples, so
+// two lines can change on the same one (tests/check.h's Signal cannot say).
+struct Samples {
+    std::vector<float> a, b;
+    void push(bool la, bool lb, int n)
+    {
+        a.insert(a.end(), size_t(n), la ? 3.3f : 0.0f);
+        b.insert(b.end(), size_t(n), lb ? 3.3f : 0.0f);
+    }
+    Line lineA() const { return digitize(a.data(), a.size(), 1.65f, 0.2f); }
+    Line lineB() const { return digitize(b.data(), b.size(), 1.65f, 0.2f); }
+};
+
+// SDA takes its next bit on the very sample SCL falls (a hold time under one
+// sample interval, as most masters have at 10 samples a bit): a data change,
+// not a START or a STOP.
+TEST(i2c_sda_changes_on_the_scl_fall_sample)
+{
+    Samples s; // a = SCL, b = SDA
+    s.push(1, 1, 10);
+    s.push(1, 0, 5); // START
+    auto byte = [&](uint8_t v, bool ack) {
+        for (int k = 8; k >= 0; --k) {
+            const bool b = k ? (v >> (k - 1)) & 1 : !ack;
+            s.push(0, b, 5); // SCL falls, SDA changes: the same sample
+            s.push(1, b, 5);
+        }
+    };
+    byte(0x50 << 1, true);
+    byte(0xA5, true);
+    byte(0x5A, false);
+    s.push(0, 0, 5);
+    s.push(1, 0, 5);
+    s.push(1, 1, 10); // STOP
+    Result r;
+    decodeI2c(s.lineA(), s.lineB(), 1e-6, r);
+    CHECK_EQ(r.events.size(), 5); // START, address, two bytes, STOP
+    if (r.events.size() == 5) {
+        CHECK(r.events[0].kind == i2c::Start);
+        CHECK(r.events[1].kind == i2c::Address);
+        CHECK_EQ(r.events[1].value, 0x50);
+        CHECK_EQ(r.events[1].flags, 0);
+        CHECK_EQ(r.events[2].value, 0xA5);
+        CHECK_EQ(r.events[2].flags, 0);
+        CHECK_EQ(r.events[3].value, 0x5A);
+        CHECK_EQ(r.events[3].flags, Nack);
+        CHECK(r.events[4].kind == i2c::Stop);
+    }
+    CHECK(r.notes.empty());
+}
+
+// The same on signals with times that are not whole samples: 100 kHz, SDA
+// changing 300 ns after SCL falls, at 1 and 2 MS/s and two sampling phases.
+TEST(i2c_hold_time_under_a_sample)
+{
+    for (double rate : {1e6, 2e6}) {
+        for (double phase : {130e-9, 420e-9}) {
+            Signal scl, sda;
+            bool d = true;
+            double t = 50e-6 + phase, lastC = 0.0, lastD = 0.0;
+            bool c = true;
+            auto setC = [&](bool v, double at) { scl.hold(c, at - lastC); lastC = at; c = v; };
+            auto setD = [&](bool v, double at) { sda.hold(d, at - lastD); lastD = at; d = v; };
+            setD(false, t); // START
+            t += 5e-6;
+            auto bit = [&](bool b) {
+                setC(false, t);
+                if (b != d)
+                    setD(b, t + 300e-9);
+                t += 5e-6;
+                setC(true, t);
+                t += 5e-6;
+            };
+            const uint8_t bytes[] = {0xA0, 0x00, 0xFF, 0x55, 0xAA, 0x81, 0x7E, 0x33};
+            for (uint8_t v : bytes) {
+                for (int k = 7; k >= 0; --k)
+                    bit((v >> k) & 1);
+                bit(false); // ACK
+            }
+            setC(false, t);
+            if (d)
+                setD(false, t + 300e-9);
+            t += 5e-6;
+            setC(true, t);
+            t += 5e-6;
+            setD(true, t); // STOP
+            t += 50e-6;
+            scl.hold(c, t - lastC);
+            sda.hold(d, t - lastD);
+            const double dt = 1.0 / rate;
+            Result r;
+            decodeI2c(digital(scl, dt, t), digital(sda, dt, t), dt, r);
+            CHECK_EQ(r.events.size(), 10); // START, 8 bytes, STOP
+            int wrong = 0;
+            for (size_t i = 1; i + 1 < r.events.size() && i <= 8; ++i) {
+                const Event &e = r.events[i];
+                const uint32_t want = i == 1 ? uint32_t(bytes[0] >> 1) : uint32_t(bytes[i - 1]);
+                wrong += e.value != want || (e.flags & (ErrorFlags | Partial)) != 0;
+            }
+            CHECK_EQ(wrong, 0);
+        }
+    }
+}
+
+// SDA changing on the very sample SCL rises: the bit read is a guess, and its
+// byte says so.
+TEST(i2c_sda_changes_on_the_scl_rise_sample)
+{
+    Samples s;
+    s.push(1, 1, 10);
+    s.push(1, 0, 5); // START
+    s.push(0, 0, 5);
+    auto byte = [&](uint8_t v, bool ack, bool late) {
+        for (int k = 8; k >= 0; --k) {
+            const bool b = k ? (v >> (k - 1)) & 1 : !ack;
+            if (!late)
+                s.push(0, b, 2); // set up two samples before the rise
+            s.push(1, b, 5);     // late: changes on the rise sample itself
+            s.push(0, b, late ? 5 : 3);
+        }
+    };
+    byte(0x50 << 1, true, false);
+    byte(0xA5, true, true);
+    byte(0x3C, true, false);
+    s.push(0, 0, 5);
+    s.push(1, 0, 5);
+    s.push(1, 1, 10); // STOP
+    Result r;
+    decodeI2c(s.lineA(), s.lineB(), 1e-6, r);
+    CHECK_EQ(r.events.size(), 5);
+    if (r.events.size() == 5) {
+        CHECK_EQ(r.events[1].value, 0x50);
+        CHECK_EQ(r.events[1].flags, 0);
+        CHECK_EQ(r.events[2].value, 0xA5);
+        CHECK_EQ(r.events[2].flags, Ambiguous);
+        CHECK_EQ(r.events[3].value, 0x3C);
+        CHECK_EQ(r.events[3].flags, 0);
+    }
+}
+
+// A byte cut by a STOP has no acknowledge bit and, as an address, no R/W bit:
+// its text must not claim either.
+TEST(i2c_text_of_a_cut_byte)
+{
+    I2cGen g(100e3);
+    g.idle();
+    g.start();
+    g.bit(1); // three address bits, then STOP
+    g.bit(0);
+    g.bit(1);
+    g.stop();
+    g.idle();
+    g.start();
+    g.byte(0x3C << 1, true);
+    g.bit(1);
+    g.bit(1);
+    g.stop();
+    g.idle();
+    const double dt = 1.0 / 4e6;
+    Result r;
+    decodeI2c(digital(g.scl, dt), digital(g.sda, dt), dt, r);
+    CHECK_EQ(r.events.size(), 7); // S, cut address, P, S, address, cut data, P
+    if (r.events.size() == 7) {
+        const Text a = r.textOf(r.events[1]), d = r.textOf(r.events[5]);
+        CHECK(r.events[1].kind == i2c::Address);
+        CHECK_EQ(r.events[1].flags, FramingError | Partial);
+        CHECK(a.data == "0x5 (3 bits)");
+        CHECK(a.label == "5");
+        CHECK(d.data == "0x3 (2 bits)");
+        CHECK(r.textOf(r.events[4]).data == "write 0x3C ACK");
+    }
+}
+
+// A word after a pause starts at its own first clock edge, in every mode
+// (modes 0 and 2 have a trailing edge after the last bit of the word before).
+TEST(spi_word_start_after_a_pause)
+{
+    const double dt = 1.0 / 10e6;
+    for (int mode = 0; mode < 4; ++mode) {
+        SpiGen g(500e3, mode);
+        g.idle(20e-6);
+        g.word(0xA5, 8);
+        g.idle(500e-6);
+        g.word(0x81, 8);
+        g.idle(20e-6);
+        SpiOptions o;
+        o.mode = mode;
+        Result r;
+        decodeSpi(digital(g.clk, dt), digital(g.data, dt), dt, o, r);
+        CHECK_EQ(r.events.size(), 2);
+        if (r.events.size() == 2) {
+            CHECK_EQ(r.events[1].value, 0x81);
+            // 20 us + 16.5 us of word + 500 us of idle + half a clock: sample 5370.
+            CHECK(r.events[1].start >= 5365 && r.events[1].start <= 5375);
+            CHECK(r.events[1].end - r.events[1].start < 200); // 16 us, not 516
+            CHECK(r.events[0].end <= r.events[1].start);
+        }
+    }
+}
+
+// A slow clock: the default word gap follows the clock, so 20 kHz reads as
+// words and not as one bit a word. A fixed gap shorter than the clock's own
+// half period cannot work and says so.
+TEST(spi_slow_clock)
+{
+    const double dt = 1e-6;
+    SpiGen g(20e3, 0); // 25 us a half period
+    g.idle(200e-6);
+    g.word(0xA5, 8);
+    g.word(0x3C, 8);
+    g.idle(400e-6);
+    g.word(0x0F, 8);
+    g.idle(200e-6);
+    Result r;
+    decodeSpi(digital(g.clk, dt), digital(g.data, dt), dt, SpiOptions{}, r);
+    CHECK_EQ(r.events.size(), 3);
+    if (r.events.size() == 3) {
+        CHECK_EQ(r.events[0].value, 0xA5);
+        CHECK_EQ(r.events[1].value, 0x3C);
+        CHECK_EQ(r.events[2].value, 0x0F);
+        CHECK_EQ(r.events[0].flags | r.events[1].flags | r.events[2].flags, 0);
+    }
+    CHECK(r.notes.empty());
+    SpiOptions fixed;
+    fixed.gap = 10e-6;
+    Result r2;
+    decodeSpi(digital(g.clk, dt), digital(g.data, dt), dt, fixed, r2);
+    CHECK_EQ(r2.notes.size(), 1);
+}
+
+// The waveform strip finds the events in view with a binary search on their
+// start: every decoder must give them in start order, inside the record, on
+// any input.
+TEST(events_in_start_order_on_garbage)
+{
+    const size_t n = 60000;
+    for (int maxRun : {1, 3, 8, 40}) {
+        std::vector<float> va(n), vb(n);
+        uint32_t x = 12345u + uint32_t(maxRun);
+        auto fill = [&](std::vector<float> &v) {
+            bool level = true;
+            size_t i = 0;
+            while (i < n) {
+                x = x * 1664525u + 1013904223u;
+                const int run = 1 + int((x >> 16) % uint32_t(maxRun));
+                for (int k = 0; k < run && i < n; ++k)
+                    v[i++] = level ? 3.3f : 0.0f;
+                level = !level;
+            }
+        };
+        fill(va);
+        fill(vb);
+        const Line a = digitize(va.data(), n, 1.65f, 0.2f), b = digitize(vb.data(), n, 1.65f, 0.2f);
+        auto bad = [&](const Result &r) {
+            int count = 0;
+            for (size_t i = 0; i < r.events.size(); ++i) {
+                const Event &e = r.events[i];
+                count += (i && e.start < r.events[i - 1].start) || e.start < 0 || e.end < e.start ||
+                         e.end > int64_t(n);
+            }
+            return count;
+        };
+        for (double spb : {2.5, 4.0, 8.7}) {
+            UartOptions o;
+            o.baud = 1.0 / (spb * 1e-6);
+            Result r;
+            decodeUart(a, 1e-6, o, r);
+            CHECK_EQ(bad(r), 0);
+        }
+        Result ri;
+        decodeI2c(a, b, 1e-6, ri);
+        CHECK(maxRun == 1 || !ri.events.empty()); // runs of 1: both lines toggle together
+        CHECK_EQ(bad(ri), 0);
+        for (int mode = 0; mode < 4; ++mode) {
+            SpiOptions o;
+            o.mode = mode;
+            Result r;
+            decodeSpi(a, b, 1e-6, o, r);
+            CHECK(!r.events.empty());
+            CHECK_EQ(bad(r), 0);
+        }
+    }
 }

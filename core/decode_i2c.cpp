@@ -5,8 +5,15 @@
 // a START is the 7-bit address and the R/W bit (1 = read).
 //
 // Both lines are merged in sample order. When SDA and SCL change on the same
-// sample their true order is unknown: SDA is taken first and whatever comes
-// of it is flagged Ambiguous.
+// sample their true order is unknown, and the likely one is taken:
+// - SCL falling: SCL first. The transmitter puts its next bit out right
+//   after the fall (tHD;DAT may be 0), which at a few samples a bit lands on
+//   the same sample; SDA first would read every such bit as a START or STOP.
+//   A real START has SCL fall tHD;STA later (0.6 us or more below 1 MHz): on
+//   the same sample only when a whole SCL half period is under two samples,
+//   which the short-high note reports.
+// - SCL rising: SDA first, as data set up late. The bit read is a guess and
+//   its byte is flagged Ambiguous.
 #include "decode_i2c.h"
 
 #include <algorithm>
@@ -70,13 +77,12 @@ void decodeI2c(const Line &scl, const Line &sda, double dt, Result &out)
         const int64_t ca = ci < ce.size() ? ce[ci].at : INT64_MAX;
         const int64_t da = di < de.size() ? de[di].at : INT64_MAX;
         const bool same = ca == da;
-        if (da <= ca) { // SDA first (also on a tie)
+        if (da < ca || (same && ce[ci].high)) { // SDA first; on a tie only before an SCL rise
             const Edge &d = de[di++];
             if (d.at >= samples)
                 break;
             sdaHigh = d.high;
             if (sclHigh) {
-                const uint16_t amb = same ? uint16_t(Ambiguous) : uint16_t(0);
                 if (!d.high) { // START / repeated START
                     closePending(d.at);
                     cutByte(d.at);
@@ -85,7 +91,6 @@ void decodeI2c(const Line &scl, const Line &sda, double dt, Result &out)
                     e.start = d.at;
                     e.end = d.at + 1;
                     e.bits = 0;
-                    e.flags = amb;
                     out.events.push_back(e);
                     active = true;
                     expectAddress = true;
@@ -97,7 +102,6 @@ void decodeI2c(const Line &scl, const Line &sda, double dt, Result &out)
                     e.start = d.at;
                     e.end = d.at + 1;
                     e.bits = 0;
-                    e.flags = amb;
                     out.events.push_back(e);
                     active = false;
                     expectAddress = false;
@@ -124,7 +128,7 @@ void decodeI2c(const Line &scl, const Line &sda, double dt, Result &out)
             byteStart = c.at;
             value = 0;
         }
-        if (same && di > 0 && de[di - 1].at == c.at)
+        if (di > 0 && de[di - 1].at == c.at) // SDA changed on this very sample
             byteFlags |= Ambiguous;
         if (bit < 8) {
             value = (value << 1) | uint32_t(sdaHigh);
@@ -182,6 +186,17 @@ Text i2cText(const Result &, const Event &e)
     case i2c::Start: return {"START", "", "S"};
     case i2c::Restart: return {"Sr", "", "Sr"};
     case i2c::Stop: return {"STOP", "", "P"};
+    default: break;
+    }
+    if (e.flags & Partial) {
+        // Cut by a START, a STOP or the record's end: the bits read so far,
+        // with no acknowledge bit and, in an address, no R/W bit to name.
+        char bits[24];
+        std::snprintf(bits, sizeof bits, " (%d bit%s)", int(e.bits), e.bits == 1 ? "" : "s");
+        std::snprintf(label, sizeof label, "%0*X", (e.bits + 3) / 4, unsigned(e.value));
+        return {e.kind == i2c::Address ? "Address" : "Data", hex(e.value, e.bits) + bits, label};
+    }
+    switch (e.kind) {
     case i2c::Address:
         std::snprintf(label, sizeof label, "%c %02X", e.aux ? 'R' : 'W', unsigned(e.value));
         return {"Address", std::string(e.aux ? "read " : "write ") + hex(e.value, 7) +

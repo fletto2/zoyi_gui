@@ -14,7 +14,8 @@
 using namespace dec;
 
 namespace {
-constexpr uint16_t Problems = ErrorFlags | NotChecked | Note | Partial | Ambiguous;
+// Note is none: the last transaction of every record carries it.
+constexpr uint16_t Problems = ErrorFlags | NotChecked | Partial | Ambiguous;
 // A ROM code with a right CRC: family 02h, serial 0000 01B8 1Ch, CRC A2h (LSB first on the line).
 const uint8_t Rom[] = {0x02, 0x1C, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xA2};
 
@@ -282,15 +283,16 @@ TEST(onewire_first_slot_after_the_reset)
     }
 }
 
-// Back high within 15 us is a 1 (one sample of tolerance: 16 here); held
-// longer, as a device does for a 0 it sends, is a 0.
+// Back high within 15 us is a 1; held longer, as a device does for a 0 it
+// sends, is a 0. (At 15 us to the sample it is Ambiguous: see
+// onewire_decision_at_15_us_has_no_tolerance.)
 TEST(onewire_bit_value_by_the_low_time)
 {
     Gen g;
     g.hold(true, 100);
     g.reset();
     g.presence();
-    const int64_t lows[] = {1, 16, 17, 30, 60, 120, 15, 5}; // bits 0..7: 1 1 0 0 0 0 1 1
+    const int64_t lows[] = {1, 14, 16, 30, 60, 120, 14, 5}; // bits 0..7: 1 1 0 0 0 0 1 1
     for (const int64_t low : lows) {
         g.hold(false, low);
         g.hold(true, 130 - low);
@@ -524,4 +526,204 @@ TEST(onewire_text)
     Event bad = r.events[0];
     bad.flags |= CheckError;
     CHECK(r.textOf(bad).data.find("CRC A2 bad") != std::string::npos);
+}
+
+namespace {
+// One transaction of eight slots with the given low times (us), closed by a
+// second transaction's reset. unit: microseconds a sample.
+Result slotsOf(const int64_t lows[8], int64_t unit)
+{
+    Gen g;
+    g.unit = unit;
+    g.hold(true, 100);
+    g.reset();
+    g.presence();
+    for (unsigned i = 0; i < 8; ++i) {
+        g.hold(false, lows[i]);
+        g.hold(true, 130 - lows[i]);
+    }
+    g.hold(true, 100);
+    g.transaction({0xCC});
+    g.hold(true, 100);
+    return decode(g);
+}
+void us(Signal &s, bool level, double microseconds) { s.hold(level, microseconds * 1e-6); }
+// A small generator of its own (not the library's, so the stream is the same everywhere).
+struct Random {
+    uint32_t state;
+    uint32_t next()
+    {
+        state = state * 1664525u + 1013904223u;
+        return state >> 8;
+    }
+    double real() { return double(next() % 10000) / 10000.0; } // 0 .. 1
+};
+} // namespace
+
+// The 1 / 0 decision is taken on the low time as measured, with no sample of
+// tolerance: a low of n samples lasted between n - 1 and n + 1, so one within
+// a sample of 15 us may be either and is Ambiguous.
+TEST(onewire_decision_at_15_us_has_no_tolerance)
+{
+    const struct {
+        int64_t unit, low;
+        bool one, ambiguous;
+    } cases[] = {{1, 14, true, false}, {1, 15, true, true},  {1, 16, false, false}, {1, 17, false, false},
+                 // 500 kS/s: 15 us are 7.5 samples
+                 {2, 12, true, false}, {2, 14, true, true},  {2, 16, false, true},  {2, 18, false, false},
+                 // 250 kS/s: 3.75 samples
+                 {4, 8, true, false},  {4, 12, true, true},  {4, 16, false, true},  {4, 20, false, false}};
+    for (const auto &c : cases) {
+        const int64_t lows[8] = {c.low, c.low, c.low, c.low, c.low, c.low, c.low, c.low};
+        const Result r = slotsOf(lows, c.unit);
+        CHECK_EQ(r.events.size(), 2);
+        if (r.events.size() != 2)
+            continue;
+        CHECK_EQ(r.events[0].value, c.one ? 0xFF : 0x00);
+        CHECK_EQ((r.events[0].flags & Ambiguous) != 0, c.ambiguous);
+        CHECK_EQ(r.events[0].flags & ErrorFlags, 0);
+    }
+}
+
+// Nothing but the next reset ends a transaction, so the last one of a record
+// may go on past it: Note, and LastBit in aux. The ones before it have neither.
+TEST(onewire_last_transaction_of_the_record_is_noted)
+{
+    Gen g;
+    g.hold(true, 100);
+    g.transaction({0xCC, 0x44});
+    g.hold(true, 100);
+    g.reset();
+    g.presence();
+    g.bytes({0xCC, 0xBE});
+    for (unsigned i = 0; i < 5; ++i) // the record ends 20 us after the 21st slot, DQ high
+        g.bit(0);
+    g.hold(true, 10);
+    const Result r = decode(g);
+    CHECK_EQ(r.events.size(), 2);
+    if (r.events.size() != 2)
+        return;
+    CHECK_EQ(r.events[0].flags & (Problems | Note), 0);
+    CHECK(!onewire::last(r.events[0]));
+    const Event &e = r.events[1];
+    CHECK_EQ(e.flags, Note);
+    CHECK(onewire::last(e));
+    CHECK_EQ(e.value, 0xCC);
+    CHECK_EQ(e.count, 1);
+    CHECK_EQ(onewire::spareBits(e), 5);
+    CHECK_EQ(onewire::resetSamples(e), 500);
+    CHECK(r.textOf(e).data.find("reset 500us") != std::string::npos); // no ">=": its reset is whole
+
+    Gen none; // a reset no device answers, and nothing after it
+    none.hold(true, 100);
+    none.reset();
+    none.hold(true, 1000);
+    const Result rn = decode(none);
+    CHECK_EQ(rn.events.size(), 1);
+    if (rn.events.size() == 1) {
+        CHECK_EQ(rn.events[0].flags, Note | NoResponse);
+        CHECK(onewire::last(rn.events[0]));
+    }
+
+    Gen whole; // a reset as long as the field holds: it saturates, the bit beside it stays clear
+    whole.hold(true, 100);
+    whole.hold(false, 600000);
+    whole.hold(true, 100);
+    whole.transaction({0xCC});
+    whole.hold(true, 100);
+    const Result rw = decode(whole);
+    CHECK_EQ(rw.events.size(), 2);
+    if (rw.events.size() == 2) {
+        CHECK_EQ(onewire::resetSamples(rw.events[0]), onewire::ResetMask);
+        CHECK(!onewire::last(rw.events[0]));
+        CHECK(onewire::last(rw.events[1]));
+    }
+}
+
+// A low pulse that starts within 300 us of the reset's release is the devices'
+// answer, late past 60 us; one that starts after 300 us is a slot.
+TEST(onewire_answer_window_is_300_us)
+{
+    const struct {
+        int64_t delay;
+        bool presence;
+    } cases[] = {{250, true}, {280, true}, {300, true}, {301, true}, {302, false}, {350, false}};
+    for (const auto &c : cases) {
+        Gen g;
+        g.hold(true, 100);
+        g.reset();
+        g.hold(true, c.delay);
+        g.hold(false, 60); // an answer when it is in the window, else the first slot: a 0
+        g.hold(true, 600 - c.delay);
+        g.bytes({0xFF});
+        g.hold(true, 100);
+        g.transaction({0xCC});
+        g.hold(true, 100);
+        const Result r = decode(g);
+        CHECK_EQ(r.events.size(), 2);
+        if (r.events.size() != 2)
+            continue;
+        const Event &e = r.events[0];
+        CHECK_EQ(onewire::presence(e), c.presence);
+        CHECK(e.flags & TimingError); // a late answer, or a slot before tRSTH is over
+        CHECK_EQ((e.flags & NoResponse) != 0, !c.presence);
+        CHECK_EQ(e.value, c.presence ? 0xFF : 0xFE); // the slot is the command's first bit
+        CHECK_EQ(onewire::spareBits(e), c.presence ? 0 : 1);
+    }
+}
+
+// In-limit traffic at sample periods that are no whole number of microseconds,
+// the record's first sample anywhere in a period: every byte reads, no flag.
+TEST(onewire_in_limit_traffic_at_fractional_sample_periods)
+{
+    Random random{12345};
+    for (const double period : {0.4, 1.0, 1.3, 2.7, 3.3, 3.75}) { // us a sample
+        int wrong = 0;
+        for (int record = 0; record < 60; ++record) {
+            Signal s;
+            us(s, true, 200 + random.real() * period);
+            std::vector<std::vector<uint8_t>> sent;
+            for (int t = 0; t < 3; ++t) {
+                us(s, false, 480 + random.next() % 160);
+                const double delay = 15 + random.next() % 45, low = 60 + random.next() % 180;
+                us(s, true, delay);
+                us(s, false, low);
+                us(s, true, 485 - delay - low > 5 ? 485 - delay - low : 5);
+                std::vector<uint8_t> bytes(1 + random.next() % 10);
+                for (uint8_t &b : bytes)
+                    b = uint8_t(random.next());
+                if (bytes[0] == onewire::ReadRom || bytes[0] == onewire::MatchRom)
+                    bytes[0] = onewire::SkipRom; // no ROM code to check
+                // A 1 from two samples (6 us at least) to 15 us less two samples; a 0 from 15 us
+                // and 2.5 samples to 120 us: clear of the two samples around the decision
+                // that are Ambiguous.
+                const double oneMin = std::max(6.0, 2 * period), oneMax = 15 - 2 * period,
+                             zeroMin = 15 + 2.5 * period;
+                for (const uint8_t byte : bytes)
+                    for (unsigned i = 0; i < 8; ++i) {
+                        const bool one = (byte >> i) & 1;
+                        const double l = one ? oneMin + random.real() * (oneMax - oneMin)
+                                             : zeroMin + random.real() * (120 - zeroMin);
+                        const double slot = std::max(61 + 1.5 * period, l + 2 + 2 * period) + random.next() % 30;
+                        us(s, false, l);
+                        us(s, true, slot - l);
+                    }
+                sent.push_back(bytes);
+                us(s, true, 100 + random.next() % 100);
+            }
+            us(s, true, 1000);
+            const double dt = period * 1e-6;
+            Result r;
+            decodeOneWire(digital(s, dt), dt, r);
+            bool ok = r.events.size() == sent.size();
+            for (size_t i = 0; ok && i < sent.size(); ++i) {
+                const Event &e = r.events[i];
+                ok = e.kind == onewire::Transaction && !(e.flags & Problems) && onewire::presence(e) && e.bits == 8 &&
+                     e.value == sent[i][0] && payloadIs(r, e, sent[i].data() + 1, sent[i].size() - 1) &&
+                     onewire::spareBits(e) == 0 && ((e.flags & Note) != 0) == (i + 1 == sent.size());
+            }
+            wrong += !ok;
+        }
+        CHECK_EQ(wrong, 0);
+    }
 }

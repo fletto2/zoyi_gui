@@ -20,13 +20,37 @@
 // BRS the data bit rate starts at the BRS bit's sample point and ends at the
 // CRC delimiter's sample point.
 //
-// Frame start: a recessive-to-dominant edge after 11 recessive bits (ACK
-// delimiter + EOF + intermission, or an error delimiter + intermission), or
-// in the third intermission bit right after a decoded frame. At the record
-// start the history is unknown: 8 recessive bits from the first sample are
-// taken as idle (inside a frame at most 7 recessive bits follow each other);
-// after fewer, the first frame is kept only if it decodes complete with a
-// good CRC.
+// Where the transmitter switches depends on its own sample points, which the
+// options only guess. A dominant ESI bit shows it: the edge that starts ESI
+// sets the data bit grid (and the offset found is kept as the first guess for
+// the frames after it). A recessive ESI (an error-passive transmitter) leaves
+// no edge there, and a grid a quarter of a data bit or more off reads the
+// frame as garbage (ESI itself included). So a frame with BRS that does not
+// decode clean is decoded again with the switch point moved in steps of a
+// quarter of a data bit, over the range that sample points of 50 % to 95 %
+// allow, and the first reading that is complete with a good CRC and stuff
+// count is taken. A frame the record cuts cannot be checked that way: it is
+// read with the last offset found.
+//
+// Pulses shorter than half the shortest bit (the data bit, whether the bus
+// uses it or not) are noise: they are taken out of the line before decoding,
+// so a spike neither moves the bit clock nor reads as a bit.
+//
+// Frame start: a recessive-to-dominant edge after 10 recessive bits or more.
+// A frame is followed by 11 (ACK delimiter + EOF + intermission, or an error
+// or overload delimiter + intermission), and a node may start in the third
+// intermission bit: that makes 10, and inside a frame or its delimiters no
+// dominant bit comes after more than 9 (an overload flag in the second
+// intermission bit). At the record start the history is unknown: 8 recessive
+// bits from the first sample are taken as idle (inside a frame at most 7
+// recessive bits follow each other); after fewer, the first frame is kept
+// only if it decodes complete with a good CRC.
+//
+// Errors: a node that detects an error sends its error flag (6 dominant bits)
+// from the next bit on; only after a CRC error does the flag wait for the bit
+// after the ACK delimiter. So after a missing ACK the transmitter's flag
+// starts at the ACK delimiter: that dominant delimiter is the flag, not a
+// form error of the frame.
 #include "decode_can.h"
 
 #include <algorithm>
@@ -64,7 +88,57 @@ struct Timing {
     double lenD = 1.0, spD = 0.75;  // data phase
     bool dataOk = true;             // enough samples per data bit to decode
     bool dataNoted = false;
+    // The BRS bit's length as found on the bus less the one the options give,
+    // in samples: the last one measured (ESI dominant) or found by search.
+    double brsShift = 0.0;
 };
+
+// The line without its pulses shorter than minWidth samples (both levels).
+// Edges closer than that to each other form one burst (a spike is a burst of
+// two, a spike next to a real edge one of three). In a burst the shortest
+// pulse goes first, then the next shortest, until none is too short; of
+// equal ones the last goes, as bounce follows an edge. What is left is the
+// burst's real edge, or nothing.
+Line withoutGlitches(const Line &in, double minWidth)
+{
+    Line out;
+    out.initial = in.initial;
+    out.samples = in.samples;
+    const auto &ed = in.edges;
+    out.edges.reserve(ed.size());
+    std::vector<Edge> burst;
+    for (size_t i = 0; i < ed.size();) {
+        size_t j = i + 1;
+        while (j < ed.size() && double(ed[j].at - ed[j - 1].at) < minWidth)
+            ++j;
+        if (j - i == 1) {
+            out.edges.push_back(ed[i]);
+        } else if (j - i > 16) {
+            // Plain noise: only what it changes in the end is kept.
+            if ((j - i) % 2 == 1)
+                out.edges.push_back(ed[i]);
+        } else {
+            burst.assign(ed.begin() + long(i), ed.begin() + long(j));
+            for (;;) {
+                size_t pick = burst.size();
+                int64_t width = 0;
+                for (size_t k = 0; k + 1 < burst.size(); ++k) {
+                    const int64_t w = burst[k + 1].at - burst[k].at;
+                    if (double(w) < minWidth && (pick == burst.size() || w <= width)) {
+                        pick = k;
+                        width = w;
+                    }
+                }
+                if (pick == burst.size())
+                    break;
+                burst.erase(burst.begin() + long(pick), burst.begin() + long(pick) + 2);
+            }
+            out.edges.insert(out.edges.end(), burst.begin(), burst.end());
+        }
+        i = j;
+    }
+    return out;
+}
 
 // The bit clock of one frame, in samples (double: bit times are not whole
 // numbers of samples).
@@ -80,6 +154,8 @@ struct Clock {
     double tail = -1.0;   // the next bit's length after its sample point, when not (1 - sp) * len
     double readAt = -1.0; // read the next bit no later than this fraction of it
     bool afterSwitch = false; // the bit rate just changed
+    bool switchSynced = false; // an edge set the grid of the first bit after the last switch
+    double switchJump = 0.0;   // ... and moved its start by this much
 
     Clock(const Line &l, int64_t fall, double bitLen, double samplePoint)
         : line(l), start(double(fall) - 0.5), len(bitLen), sp(samplePoint), lastIdx(fall - 1),
@@ -107,6 +183,10 @@ struct Clock {
         // switch point (its sample point) may differ from ours.
         if (last && ei < ed.size() && !ed[ei].high && ed[ei].at <= std::llround(start + at)) {
             const double edge = double(ed[ei].at) - 0.5;
+            if (afterSwitch) {
+                switchSynced = true;
+                switchJump = edge - start;
+            }
             start = (afterSwitch || edge < start + 0.5 * len) ? edge : edge - len;
         }
         afterSwitch = false;
@@ -124,13 +204,22 @@ struct Clock {
         return true;
     }
     // A new bit rate from the last sample point on: the rest of that bit is
-    // the new rate's phase after its sample point.
-    void switchRate(double bitLen, double samplePoint)
+    // the new rate's phase after its sample point. shift: what to add to that
+    // (the transmitter's sample points are not known).
+    void switchRate(double bitLen, double samplePoint, double shift = 0.0)
     {
-        start = point + (1.0 - samplePoint) * bitLen;
+        start = point + (1.0 - samplePoint) * bitLen + shift;
         len = bitLen;
         sp = samplePoint;
         afterSwitch = true;
+        switchSynced = false;
+    }
+    // The dominant run the last bit was read in: its first sample and the
+    // sample after its last one (the record's end if it goes on).
+    void dominantRun(int64_t &from, int64_t &to) const
+    {
+        from = ei ? line.edges[ei - 1].at : 0;
+        to = ei < line.edges.size() ? line.edges[ei].at : line.samples;
     }
 };
 
@@ -208,7 +297,9 @@ int64_t toSample(double x, int64_t lo, int64_t hi)
 
 // Decodes the frame whose SOF falls at sample `fall` and appends its event.
 // endPos: where the frame ended (the end of EOF when Complete).
-Outcome decodeFrame(const Line &line, int64_t fall, Timing &t, Result &out, double &endPos)
+// shift: the BRS bit's length less the one the options give (Timing::brsShift
+// or a candidate of the search in decodeBest).
+Outcome decodeFrame(const Line &line, int64_t fall, Timing &t, Result &out, double &endPos, double shift)
 {
     const int64_t samples = line.samples;
     Reader r(Clock(line, fall, t.lenN, t.spN));
@@ -218,8 +309,11 @@ Outcome decodeFrame(const Line &line, int64_t fall, Timing &t, Result &out, doub
     e.bits = 0;
     std::vector<uint8_t> data;
     bool checked = false;
+    double measured = shift; // the BRS bit's offset as this frame shows it
 
     auto emit = [&](Outcome o) {
+        if (o == Outcome::Complete && !(e.flags & ~Nack))
+            t.brsShift = measured; // a clean frame: its offset is the next frame's first guess
         if (o == Outcome::Cut) {
             e.flags |= Partial;
             e.end = samples;
@@ -299,12 +393,14 @@ Outcome decodeFrame(const Line &line, int64_t fall, Timing &t, Result &out, doub
                 endPos = r.clk.start;
                 return emit(Outcome::Error);
             }
-            r.clk.switchRate(t.lenD, t.spD);
+            r.clk.switchRate(t.lenD, t.spD, shift);
         }
         if (!r.bit(esi))
             return fail();
         if (esi)
             e.aux |= can::AuxEsi;
+        else if (brs && r.clk.switchSynced)
+            measured = shift + r.clk.switchJump; // ESI's edge shows where the switch was
         rtr = false; // FD has no remote frames: that bit was RRS
     } else {
         bool r0;
@@ -387,18 +483,31 @@ Outcome decodeFrame(const Line &line, int64_t fall, Timing &t, Result &out, doub
     if (!r.raw(delim))
         return fail();
     if (brs)
-        r.clk.switchRate(t.lenN, t.spN);
+        r.clk.switchRate(t.lenN, t.spN, -measured); // BRS and this bit together are one bit of each rate
     if (!delim)
         return error(FramingError); // CRC delimiter
     bool ack;
-    if (!r.raw(ack) || !r.raw(delim))
+    if (!r.raw(ack))
         return fail();
     if (ack)
         e.flags |= Nack;
-    else if (fdf && !delim && !r.raw(delim)) // FD: an ACK two bits long is valid
+    if (!r.raw(delim))
         return fail();
-    if (!delim)
-        return error(FramingError); // ACK delimiter
+    if (!ack && fdf && !delim && !r.raw(delim)) // FD: an ACK two bits long is valid
+        return fail();
+    if (!delim) {
+        // ACK delimiter dominant. After a missing ACK that is the
+        // transmitter's error flag, which starts right after the ACK slot:
+        // the frame ends there and the flag is an event of its own. A
+        // dominant run too short for a flag is a form error.
+        int64_t from, to;
+        r.clk.dominantRun(from, to);
+        if (ack && (to >= samples || double(to - from) >= 5.5 * t.lenN)) {
+            endPos = double(from);
+            return emit(Outcome::Error);
+        }
+        return error(FramingError);
+    }
     for (int k = 0; k < 7; ++k) {
         if (!r.raw(b))
             return fail();
@@ -407,8 +516,9 @@ Outcome decodeFrame(const Line &line, int64_t fall, Timing &t, Result &out, doub
         endPos = r.clk.begin; // the dominant bit belongs to the flag that follows
         if (k == 6) // last EOF bit dominant: the frame stands, an overload flag follows
             return emit(Outcome::Complete);
-        // After a CRC or ACK error the receivers' or the transmitter's error
-        // flag starts here: expected, not a form error of its own.
+        // After a CRC error (which no receiver that saw it acknowledges) the
+        // receivers' error flag starts here: expected, not a form error of
+        // its own.
         if (!(e.flags & (CheckError | Nack)))
             e.flags |= FramingError;
         return emit(Outcome::Error);
@@ -417,14 +527,64 @@ Outcome decodeFrame(const Line &line, int64_t fall, Timing &t, Result &out, doub
     return emit(Outcome::Complete);
 }
 
+bool cleanFrame(Outcome oc, const Result &r)
+{
+    return oc == Outcome::Complete && r.events.size() == 1 && !(r.events[0].flags & ~Nack);
+}
+
+// decodeFrame with the search for the bit rate switch (see the top of this
+// file): an FD frame with BRS that does not decode clean is read again with
+// the switch point moved, and the first clean reading is taken; with none,
+// the first reading stands.
+Outcome decodeBest(const Line &line, int64_t fall, Timing &t, Result &out, double &endPos)
+{
+    const double start = endPos;
+    Result got;
+    Outcome oc = decodeFrame(line, fall, t, got, endPos, t.brsShift);
+    if (!cleanFrame(oc, got) && oc != Outcome::Cut && got.events.size() == 1 && t.dataOk &&
+        (got.events[0].aux & can::AuxBrs)) {
+        // The nominal sample point from 50 % to 95 %, and half a data bit
+        // more each way for the data one, in quarters of a data bit.
+        const double step = 0.25 * t.lenD;
+        const int lo = int(std::floor((0.50 - t.spN) * t.lenN / step)) - 2;
+        const int hi = int(std::ceil((0.95 - t.spN) * t.lenN / step)) + 2;
+        std::vector<double> shifts;
+        for (int n = std::max(lo, -400); n <= std::min(hi, 400); ++n)
+            if (std::fabs(n * step - t.brsShift) > 0.1 * step)
+                shifts.push_back(n * step);
+        const double tried = t.brsShift;
+        std::sort(shifts.begin(), shifts.end(),
+                  [&](double a, double b) { return std::fabs(a - tried) < std::fabs(b - tried); });
+        for (double s : shifts) {
+            Result alt;
+            double end = start;
+            const Outcome oa = decodeFrame(line, fall, t, alt, end, s);
+            if (cleanFrame(oa, alt)) {
+                alt.notes = std::move(got.notes);
+                got = std::move(alt);
+                oc = oa;
+                endPos = end;
+                break;
+            }
+        }
+    }
+    out.notes.insert(out.notes.end(), got.notes.begin(), got.notes.end());
+    for (Event e : got.events) {
+        if (e.count)
+            out.setPayload(e, got.payload(e), e.count);
+        out.events.push_back(e);
+    }
+    return oc;
+}
+
 } // namespace
 
-void decodeCan(const Line &line, double dt, const CanOptions &o, Result &out)
+void decodeCan(const Line &raw, double dt, const CanOptions &o, Result &out)
 {
     out.protocol = "CAN";
     out.dt = dt;
     out.text = canText;
-    if (!(dt > 0.0) || !(o.bitrate > 0.0) || line.samples <= 0)
+    if (!(dt > 0.0) || !(o.bitrate > 0.0) || raw.samples <= 0)
         return;
     Timing t;
     t.lenN = 1.0 / (o.bitrate * dt);
@@ -435,6 +595,8 @@ void decodeCan(const Line &line, double dt, const CanOptions &o, Result &out)
     if (!checkRate(t.lenN, 8.0, 4.0, out))
         return;
     const double L = t.lenN;
+    // Noise out first: no real bit is shorter than half the shortest bit.
+    const Line line = withoutGlitches(raw, 0.5 * std::min(t.lenN, t.lenD));
     const auto &ed = line.edges;
     const int64_t samples = line.samples;
 
@@ -470,8 +632,8 @@ void decodeCan(const Line &line, double dt, const CanOptions &o, Result &out)
         bool sof;
         switch (mode) {
         case Mode::AfterFrame: sof = fall >= eofEnd + 1.5 * L; break;
-        case Mode::RecordStart: sof = k == 0 ? fall >= 8.0 * L : fall - rise >= 10.5 * L; break;
-        default: sof = fall - rise >= 10.5 * L; break;
+        case Mode::RecordStart: sof = k == 0 ? fall >= 8.0 * L : fall - rise >= 9.5 * L; break;
+        default: sof = fall - rise >= 9.5 * L; break;
         }
         const bool trial = !sof && mode == Mode::RecordStart && k == 0;
         if (!sof && !trial) {
@@ -490,10 +652,9 @@ void decodeCan(const Line &line, double dt, const CanOptions &o, Result &out)
             // start inside a frame's last bits or inside a frame. Take the
             // frame only if it decodes complete with a good CRC.
             Result scratch;
-            oc = decodeFrame(line, f, t, scratch, endPos);
+            oc = decodeBest(line, f, t, scratch, endPos);
             out.notes.insert(out.notes.end(), scratch.notes.begin(), scratch.notes.end());
-            if (oc == Outcome::Complete && scratch.events.size() == 1 &&
-                (scratch.events[0].flags & ~Nack) == 0) {
+            if (cleanFrame(oc, scratch)) {
                 Event e = scratch.events[0];
                 if (e.count)
                     out.setPayload(e, scratch.payload(e), e.count);
@@ -505,7 +666,7 @@ void decodeCan(const Line &line, double dt, const CanOptions &o, Result &out)
                 continue;
             }
         } else {
-            oc = decodeFrame(line, f, t, out, endPos);
+            oc = decodeBest(line, f, t, out, endPos);
         }
         if (oc == Outcome::Cut)
             break;

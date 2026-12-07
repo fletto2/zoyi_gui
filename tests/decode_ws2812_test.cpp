@@ -401,3 +401,195 @@ TEST(ws2812_600_led_strip)
     CHECK_EQ(wrong, 0);
     CHECK(r.notes.empty());
 }
+
+// The 50 us of a reset have one sample of tolerance and no more: 10 ns here.
+TEST(ws2812_reset_has_one_sample_of_tolerance)
+{
+    const struct {
+        uint32_t low;
+        unsigned number; // of the LED after the low
+    } cases[] = {{49980, 2}, {49990, 1}};
+    for (const auto &c : cases) {
+        Wave w;
+        w.reset();
+        w.led(1, 2, 3);
+        w.hold(0, c.low - 450);
+        w.led(4, 5, 6);
+        w.reset();
+        const Result r = decode(w);
+        CHECK_EQ(r.events.size(), 2);
+        CHECK(isLed(r, 1, c.number, 4, 5, 6));
+    }
+}
+
+namespace {
+Result decodeV5(const Wave &w)
+{
+    Ws2812Options o;
+    o.timing = ws2812::Timing::Ws2812bV5;
+    Result r;
+    decodeWs2812(w.line(), w.dt(), o, r);
+    return r;
+}
+// One LED of 24 equal pulses between two resets of 300 us.
+Wave sameV5(uint32_t high, uint32_t low)
+{
+    Wave w;
+    w.reset(300000);
+    for (unsigned i = 0; i < 24; ++i)
+        w.pulse(high, low);
+    w.reset(300000);
+    return w;
+}
+struct Random { // the same stream everywhere
+    uint32_t state;
+    uint32_t next()
+    {
+        state = state * 1664525u + 1013904223u;
+        return state >> 8;
+    }
+    double real() { return double(next() % 10000) / 10000.0; } // 0 .. 1
+};
+} // namespace
+
+// The WS2812B-V5's times (Ws2812Options::timing): a 0 is high for 220..380 ns,
+// a 1 for 580 ns..1 us, decided at 480 ns; a reset is 280 us.
+TEST(ws2812b_v5_timing)
+{
+    const struct {
+        uint32_t high;
+        bool one, ambiguous, timing;
+    } cases[] = {{220, false, false, false}, {210, false, false, false}, {200, false, false, true},
+                 {300, false, false, false}, {380, false, false, false}, {390, false, true, false},
+                 {470, false, true, false},  {480, true, true, false},   {570, true, true, false},
+                 {580, true, false, false},  {800, true, false, false},  {1000, true, false, false},
+                 {1010, true, false, false}, {1020, true, false, true}};
+    for (const auto &c : cases) {
+        const Result r = decodeV5(sameV5(c.high, 700));
+        CHECK_EQ(r.events.size(), 1);
+        if (r.events.size() != 1)
+            continue;
+        const Event &e = r.events[0];
+        CHECK_EQ(e.value, c.one ? 0xFFFFFF : 0);
+        CHECK_EQ((e.flags & Ambiguous) != 0, c.ambiguous);
+        CHECK_EQ((e.flags & TimingError) != 0, c.timing);
+    }
+    // Its shortest 1 with the default times: under 0.6 us, a 0, in the gap.
+    const Result b = decode(sameV5(580, 700));
+    CHECK_EQ(b.events.size(), 1);
+    if (b.events.size() == 1) {
+        CHECK_EQ(b.events[0].value, 0);
+        CHECK(b.events[0].flags & Ambiguous);
+    }
+    // A bit, rise to rise, of 0.8 to 2 us.
+    CHECK_EQ(decodeV5(sameV5(220, 570)).events[0].flags & TimingError, 0); // 0.79 us: a sample of tolerance
+    CHECK(decodeV5(sameV5(220, 560)).events[0].flags & TimingError);
+    CHECK_EQ(decodeV5(sameV5(1000, 1010)).events[0].flags & TimingError, 0);
+    CHECK(decodeV5(sameV5(1000, 1020)).events[0].flags & TimingError);
+
+    // A reset is 280 us: 60 us of low goes on with the same cycle.
+    const struct {
+        uint32_t low;
+        unsigned number;
+    } resets[] = {{60000, 2}, {279980, 2}, {279990, 1}, {300000, 1}};
+    for (const auto &c : resets) {
+        Wave w;
+        w.reset(300000);
+        for (unsigned i = 0; i < 24; ++i)
+            w.pulse((0x010203u >> (23 - i)) & 1 ? 800 : 300, 700);
+        w.hold(0, c.low - 700);
+        for (unsigned i = 0; i < 24; ++i)
+            w.pulse((0x040506u >> (23 - i)) & 1 ? 800 : 300, 700);
+        w.reset(300000);
+        const Result r = decodeV5(w);
+        CHECK_EQ(r.events.size(), 2);
+        CHECK(isLed(r, 0, 1, 1, 2, 3));
+        CHECK(isLed(r, 1, c.number, 4, 5, 6));
+        if (c.low == 60000) // the default times take it for a reset
+            CHECK(isLed(decode(w), 1, 1, 4, 5, 6));
+    }
+
+    // A record that starts inside a cycle: the fragment says which reset it waits for.
+    Wave mid;
+    mid.hold(0, 1000);
+    for (unsigned i = 0; i < 8; ++i)
+        mid.pulse(300, 700);
+    mid.reset(300000);
+    for (unsigned i = 0; i < 24; ++i)
+        mid.pulse(800, 700);
+    mid.reset(300000);
+    const Result rm = decodeV5(mid);
+    CHECK_EQ(rm.events.size(), 2);
+    if (rm.events.size() == 2) {
+        CHECK(rm.events[0].kind == ws2812::Fragment);
+        CHECK_EQ(rm.events[0].aux, 280);
+        CHECK(rm.textOf(rm.events[0]).data == "before the first reset (280 us low)");
+    }
+    const Result rd = decode(mid);
+    CHECK(!rd.events.empty() && rd.events[0].kind == ws2812::Fragment &&
+          rd.textOf(rd.events[0]).data == "before the first reset (50 us low)");
+
+    // The sample rate is judged by its 0.3 us: 10 MS/s is three samples.
+    Wave slow;
+    slow.unit = 100;
+    slow.reset(300000);
+    for (unsigned i = 0; i < 24; ++i)
+        slow.pulse(i & 1 ? 800 : 300, 700);
+    slow.reset(300000);
+    const Result rs = decodeV5(slow);
+    CHECK_EQ(rs.notes.size(), 1);
+    if (rs.notes.size() == 1)
+        CHECK(rs.notes[0] == "3.0 samples in a 0.3 us high time: use a faster timebase (16.7 MS/s or more)");
+    const Result rb = decode(slow);
+    CHECK_EQ(rb.notes.size(), 1);
+    if (rb.notes.size() == 1)
+        CHECK(rb.notes[0] == "4.0 samples in a 0.4 us high time: use a faster timebase (12.5 MS/s or more)");
+}
+
+// In-limit bits at sample periods that divide no time of theirs, at every
+// phase of the sample clock: every LED reads, no flag. Each time is kept 1.5
+// samples inside its limit (a time is measured to a sample either way).
+TEST(ws2812_bits_at_fractional_sample_periods)
+{
+    Random random{2812};
+    const struct {
+        ws2812::Timing timing;
+        double zeroMin, zeroMax, oneMin, oneMax, bitMin, bitMax, reset; // ns
+    } parts[] = {{ws2812::Timing::Ws2812b, 250, 550, 650, 950, 650, 1850, 60000},
+                 {ws2812::Timing::Ws2812bV5, 220, 380, 580, 1000, 800, 2000, 300000}};
+    for (const auto &p : parts)
+        for (const double period : {8.0, 12.5, 31.25, 37.0, 50.0}) { // ns a sample
+            const double m = 1.5 * period;
+            int wrong = 0;
+            for (int phase = 0; phase < 16; ++phase) {
+                Signal s;
+                s.hold(false, (p.reset + phase * period / 16.0) * 1e-9);
+                std::vector<uint32_t> leds(1 + random.next() % 12);
+                for (uint32_t &led : leds) {
+                    led = random.next() & 0xFFFFFF;
+                    for (int b = 23; b >= 0; --b) {
+                        const bool one = (led >> b) & 1;
+                        const double lo = (one ? p.oneMin : p.zeroMin) + m, hi = (one ? p.oneMax : p.zeroMax) - m;
+                        const double high = lo + random.real() * (hi - lo);
+                        const double shortest = std::max(p.bitMin + m, high + 150), longest = p.bitMax - m;
+                        const double bit = shortest + random.real() * (longest - shortest);
+                        s.hold(true, high * 1e-9);
+                        s.hold(false, (bit - high) * 1e-9);
+                    }
+                }
+                s.hold(false, p.reset * 1e-9);
+                Ws2812Options o;
+                o.timing = p.timing;
+                const double dt = period * 1e-9;
+                Result r;
+                decodeWs2812(digital(s, dt), dt, o, r);
+                bool ok = r.events.size() == leds.size() && r.notes.empty();
+                for (size_t i = 0; ok && i < leds.size(); ++i) {
+                    const Event &e = r.events[i];
+                    ok = e.kind == ws2812::Led && !e.flags && e.bits == 24 && e.value == leds[i] && e.aux == i + 1;
+                }
+                wrong += !ok;
+            }
+            CHECK_EQ(wrong, 0);
+        }
+}

@@ -621,8 +621,12 @@ TEST(can_stuff_error)
 
 TEST(can_nack)
 {
-    // No node acknowledges: ACK slot recessive, the transmitter's error flag
-    // after the ACK delimiter, then the frame again, acknowledged.
+    // No node acknowledges: ACK slot recessive, then the transmitter's error
+    // flag. An error flag starts at the bit after the one the error was
+    // detected in (only a CRC error's flag waits for the bit after the ACK
+    // delimiter: can_crc_error), so here it takes the ACK delimiter's place:
+    // 6 dominant bits from there, all of them the flag's, and no form error
+    // on the frame. Then the frame again, acknowledged.
     Frame f = classic(0x055, {0x01});
     f.ack = false;
     Frame g = fd(0x056, seq(12, 7), true);
@@ -630,12 +634,12 @@ TEST(can_nack)
     Bus bus(500e3, 2e6);
     bus.idle(12);
     auto b = build(f).bits;
-    bus.bits(b, b.size() - 7);
+    bus.bits(b, b.size() - 8); // up to the ACK slot
     bus.errorFrame();
     f.ack = true;
     bus.frame(f);
     b = build(g).bits;
-    bus.bits(b, b.size() - 7);
+    bus.bits(b, b.size() - 8);
     bus.errorFrame();
     bus.idle(2);
     const Result r = run(bus, DtFd);
@@ -643,9 +647,28 @@ TEST(can_nack)
     f.ack = false;
     expectFrame(r, 0, f, Nack);
     CHECK(r.events.size() > 1 && r.events[1].kind == can::ErrorFrame);
+    CHECK(r.events.size() > 1 && r.events[1].value == 6);
+    CHECK(r.events.size() > 1 && r.events[1].start == r.events[0].end);
     f.ack = true;
     expectFrame(r, 2, f);
     expectFrame(r, 3, g, Nack);
+    CHECK(r.events.size() > 4 && r.events[4].kind == can::ErrorFrame && r.events[4].value == 6);
+    {
+        // A dominant ACK delimiter that is not a flag (one bit, after a
+        // recessive ACK slot) is a form error of the frame.
+        Frame x = classic(0x058, {0x03});
+        x.ack = false;
+        Bus one(500e3, 2e6);
+        one.idle(12);
+        auto xb = build(x).bits;
+        xb[xb.size() - 8].v = false; // the ACK delimiter
+        one.bits(xb);
+        one.idle(14);
+        const Result r1 = run(one, DtClassic);
+        CHECK_EQ(r1.events.size(), 1);
+        if (r1.events.size() == 1)
+            CHECK_EQ(r1.events[0].flags, Nack | FramingError);
+    }
     // No error flag at all after a missing ACK (a lone node on a bench).
     Frame h = classic(0x057, {0x02});
     h.ack = false;
@@ -924,4 +947,219 @@ TEST(can_short_lead_in)
     const Result r2 = run(bus2, DtFd);
     CHECK_EQ(r2.events.size(), 1);
     expectFrame(r2, 0, b);
+}
+
+TEST(can_reference_matches_real_frames)
+{
+    // The CRC fields and stuff counts of real ISO CAN FD frames, read off a
+    // bus (tests/can_fd_capture_test.cpp: ID 0x42, data 00 01 02 ...). The
+    // frame builder above must make the same: this ties its FD rules (the
+    // CRCs' start value, what they cover, the stuff count) to a real
+    // controller and not only to this project's reading of the standard.
+    struct Real {
+        bool ext, brs;
+        int bytes;
+        uint32_t crc;
+        int stuffCount;
+    };
+    const Real real[] = {
+        {false, false, 8, 0x0B59A, 2},    {false, true, 8, 0x1B77F, 2},    {true, false, 8, 0x02D8B, 5},
+        {true, true, 8, 0x12F6E, 5},      {false, false, 64, 0x1BAD13, 2}, {false, true, 64, 0x155D3B, 2},
+        {true, false, 64, 0x1BC76F, 5},   {true, true, 64, 0x153747, 5},
+    };
+    for (const Real &x : real) {
+        std::vector<uint8_t> d;
+        for (int i = 0; i < x.bytes; ++i)
+            d.push_back(uint8_t(i));
+        const Built b = build(fd(0x42, d, x.brs, x.ext));
+        CHECK_EQ(b.crc, x.crc);
+        CHECK_EQ(b.stuffCount % 8, x.stuffCount);
+    }
+}
+
+TEST(can_fd_switch_point_unknown_esi_recessive)
+{
+    // The transmitter's sample points differ from the options (the decoder's
+    // defaults are 87.5 % / 75 %) and ESI is recessive, so no edge shows
+    // where the bit rate switched: the decoder has to find the switch point
+    // from the frame itself. Every frame here has ESI recessive (nothing to
+    // learn from another frame), at 2 and 5 Mbit/s, CRC-17 and CRC-21.
+    struct Case {
+        double data, spn, spd;
+    };
+    const Case cases[] = {{2e6, 0.75, 0.80}, {2e6, 0.75, 0.60}, {2e6, 0.80, 0.60}, {5e6, 0.75, 0.80},
+                          {5e6, 0.80, 0.70}, {5e6, 0.70, 0.75}, {2e6, 0.90, 0.60}};
+    for (const Case &c : cases) {
+        for (double lead : {12.0, 12.3, 12.7}) {
+            Bus bus(500e3, c.data, c.spn, c.spd);
+            std::vector<Frame> frames;
+            for (int i = 0; i < 6; ++i) {
+                Frame f = fd(0x470 + uint32_t(i), seq(i % 2 ? 3 : 20, 0xEF + i * 29), true, i == 4);
+                f.esi = true;
+                frames.push_back(f);
+            }
+            bus.idle(lead);
+            for (const Frame &f : frames)
+                bus.frame(f);
+            bus.idle(5);
+            CanOptions o;
+            o.dataBitrate = c.data;
+            const double dt = 1.0 / (c.data * 6.85);
+            const Result r = run(bus, dt, -1.0, o);
+            CHECK_EQ(r.events.size(), frames.size());
+            if (r.events.size() != frames.size())
+                std::printf("  data %.0f M, bus sample points %.2f/%.2f, lead %.1f\n", c.data / 1e6, c.spn, c.spd,
+                            lead);
+            for (size_t i = 0; i < frames.size(); ++i)
+                expectFrame(r, i, frames[i]);
+        }
+    }
+    // The frame named in the review: 500k/2M, 75 % / 60 %, ID 0x476, EF BD E6.
+    Frame f = fd(0x476, {0xEF, 0xBD, 0xE6}, true);
+    f.esi = true;
+    Bus bus(500e3, 2e6, 0.75, 0.60);
+    bus.idle(12);
+    bus.frame(f);
+    bus.idle(6);
+    const Result r = run(bus, 1.0 / (500e3 * 20.0));
+    CHECK_EQ(r.events.size(), 1);
+    expectFrame(r, 0, f);
+}
+
+TEST(can_sof_after_error_delimiter)
+{
+    // A frame may start in the third intermission bit, so 10 recessive bits
+    // after an error flag (8 of the delimiter, 2 of intermission) are enough
+    // before its SOF. An overload flag in the second intermission bit comes
+    // after 9: that one is a flag, not a frame.
+    const Frame f = classic(0x3C3, {0x00, 0x00, 0x11});
+    const Frame next = classic(0x3C5, {0x99});
+    Built b = build(f);
+    CHECK(b.firstDataStuff > 0);
+    const size_t j = size_t(b.firstDataStuff);
+    b.bits[j].v = !b.bits[j].v; // a stuff error, then the error flag
+    {
+        Bus bus(500e3, 2e6);
+        bus.idle(12);
+        bus.bits(b.bits, j + 1);
+        bus.dominant(6);
+        bus.idle(10);
+        bus.frame(next);
+        bus.idle(5);
+        const Result r = run(bus, DtClassic);
+        CHECK_EQ(r.events.size(), 3);
+        if (r.events.size() == 3) {
+            CHECK_EQ(r.events[0].flags, StuffError | NotChecked);
+            CHECK(r.events[1].kind == can::ErrorFrame);
+        }
+        expectFrame(r, 2, next);
+    }
+    {
+        Bus bus(500e3, 2e6);
+        bus.idle(12);
+        bus.bits(b.bits, j + 1);
+        bus.dominant(6);
+        bus.idle(9);
+        bus.dominant(6); // an overload flag from the second intermission bit
+        bus.idle(11);
+        bus.frame(next);
+        bus.idle(5);
+        const Result r = run(bus, DtClassic);
+        CHECK_EQ(r.events.size(), 4);
+        if (r.events.size() == 4) {
+            CHECK_EQ(r.events[0].flags, StuffError | NotChecked);
+            CHECK(r.events[1].kind == can::ErrorFrame);
+            CHECK(r.events[2].kind == can::ErrorFrame);
+            CHECK_EQ(r.events[2].value, 6);
+        }
+        expectFrame(r, 3, next);
+    }
+}
+
+TEST(can_fd_ack_two_bits)
+{
+    // ISO 11898-1: in an FD frame the receivers' ACKs may not line up, so a
+    // dominant ACK two bits long is valid. In a classical frame the second
+    // dominant bit is the ACK delimiter: a form error.
+    const Frame next = classic(0x124, {0x01});
+    for (bool isFd : {true, false}) {
+        const Frame f = isFd ? fd(0x321, seq(8, 3), true) : classic(0x321, seq(8, 3));
+        Bus bus(500e3, 2e6);
+        bus.idle(12);
+        const auto b = build(f).bits;
+        bus.bits(b, b.size() - 8); // up to the ACK slot (dominant)
+        bus.dominant(1);           // its second bit
+        bus.idle(1 + 7 + 3);
+        bus.frame(next);
+        bus.idle(5);
+        const Result r = run(bus, DtFd);
+        CHECK_EQ(r.events.size(), 2);
+        expectFrame(r, 0, f, isFd ? 0 : FramingError);
+        expectFrame(r, 1, next);
+    }
+}
+
+TEST(can_last_eof_bit_dominant)
+{
+    // A dominant last EOF bit does not spoil the frame for a receiver: the
+    // frame stands and an overload flag follows from that bit on.
+    const Frame f = classic(0x123, {0xAA, 0x55});
+    const Frame next = classic(0x124, {0x01});
+    Bus bus(500e3, 2e6);
+    bus.idle(12);
+    const auto b = build(f).bits;
+    bus.bits(b, b.size() - 1);
+    bus.dominant(6);
+    bus.idle(8 + 3);
+    bus.frame(next);
+    bus.idle(5);
+    const Result r = run(bus, DtClassic);
+    CHECK_EQ(r.events.size(), 3);
+    expectFrame(r, 0, f);
+    if (r.events.size() == 3) {
+        CHECK(r.events[1].kind == can::Overload);
+        CHECK_EQ(r.events[1].value, 6);
+        CHECK_EQ(r.events[1].start, r.events[0].end);
+    }
+    expectFrame(r, 2, next);
+}
+
+TEST(can_spike_of_one_sample)
+{
+    // A spike of one sample (noise, ringing after an edge) at any place in a
+    // frame, of either level, neither moves the bit clock nor reads as a
+    // bit: a real bit is never that short. Classical at 8.6 samples a bit,
+    // FD with BRS at 6.85 samples a data bit.
+    for (bool isFd : {false, true}) {
+        const Frame f = isFd ? fd(0x2AB, {0xF0, 0x0F, 0xFF, 0x12, 0x00, 0x81}, true)
+                             : classic(0x2AB, {0xF0, 0x0F, 0xFF, 0x12});
+        const double dt = isFd ? DtFd : DtClassic;
+        Bus bus(500e3, 2e6);
+        bus.idle(12);
+        bus.frame(f);
+        bus.idle(5);
+        const std::vector<float> v = bus.s.sample(dt);
+        const size_t from = size_t(11.0 / 500e3 / dt), to = v.size() - size_t(6.0 / 500e3 / dt);
+        int tried[2] = {0, 0}, bad[2] = {0, 0};
+        for (size_t i = from; i < to; ++i) {
+            const bool level = v[i] > 1.65f;
+            bool alone = true; // two samples of its own level on each side
+            for (size_t k = i - 2; k <= i + 2; ++k)
+                alone = alone && (v[k] > 1.65f) == level;
+            if (!alone)
+                continue; // at an edge it would move the edge: no spike
+            std::vector<float> w = v;
+            w[i] = level ? 0.0f : 3.3f;
+            Result r;
+            decodeCan(digitize(w.data(), w.size(), 1.65f, 0.2f), dt, CanOptions{}, r);
+            ++tried[level];
+            const bool ok = r.events.size() == 1 && r.events[0].flags == 0 && r.events[0].value == f.id &&
+                            r.events[0].count == f.data.size() &&
+                            std::memcmp(r.payload(r.events[0]), f.data.data(), f.data.size()) == 0;
+            bad[level] += !ok;
+        }
+        CHECK(tried[0] > 100 && tried[1] > 100);
+        CHECK_EQ(bad[1], 0); // a dominant spike in a recessive stretch
+        CHECK_EQ(bad[0], 0); // a recessive spike in a dominant stretch
+    }
 }

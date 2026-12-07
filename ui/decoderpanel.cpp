@@ -12,22 +12,30 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
-#include <QSortFilterProxyModel>
+#include <QShowEvent>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QStackedWidget>
 #include <QTableView>
 #include <QTextStream>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
+#include <vector>
 
 #include "core/decoders.h"
 #include "theme.h"
 
 // ---- table model ----
 
+// The events of one result, all of them or those the search and the
+// errors-only switch keep. The filter lives here, as a list of event indices
+// rebuilt in one pass and shown with one model reset: a proxy model moves its
+// rows in runs, which took seconds on 150K events for every key typed.
 class DecodeModel : public QAbstractTableModel {
 public:
     enum Col { CIndex, CTime, CDur, CType, CData, CFlags, ColCount };
@@ -51,13 +59,41 @@ public:
                 m_unit = QStringLiteral("s");
             }
         }
+        rebuild();
+        endResetModel();
+    }
+    void setFilter(const QString &text, bool errorsOnly)
+    {
+        beginResetModel();
+        m_text = text.trimmed();
+        m_errors = errorsOnly;
+        rebuild();
         endResetModel();
     }
     const dec::Result *result() const { return m_r.get(); }
+    bool filtered() const { return m_errors || !m_text.isEmpty(); }
+    // The event shown in a row (-1: none), and the row of an event (-1: filtered out).
+    int eventAt(int row) const
+    {
+        if (!m_r || row < 0 || row >= rowCount())
+            return -1;
+        return filtered() ? m_rows[size_t(row)] : row;
+    }
+    int rowOf(int event) const
+    {
+        if (!m_r || event < 0 || event >= int(m_r->events.size()))
+            return -1;
+        if (!filtered())
+            return event;
+        const auto it = std::lower_bound(m_rows.begin(), m_rows.end(), event);
+        return it != m_rows.end() && *it == event ? int(it - m_rows.begin()) : -1;
+    }
 
     int rowCount(const QModelIndex &parent = {}) const override
     {
-        return parent.isValid() || !m_r ? 0 : int(m_r->events.size());
+        if (parent.isValid() || !m_r)
+            return 0;
+        return filtered() ? int(m_rows.size()) : int(m_r->events.size());
     }
     int columnCount(const QModelIndex &parent = {}) const override { return parent.isValid() ? 0 : ColCount; }
 
@@ -78,9 +114,10 @@ public:
 
     QVariant data(const QModelIndex &index, int role) const override
     {
-        if (!m_r || !index.isValid() || index.row() >= int(m_r->events.size()))
+        const int at = index.isValid() ? eventAt(index.row()) : -1;
+        if (at < 0)
             return {};
-        const dec::Event &e = m_r->events[size_t(index.row())];
+        const dec::Event &e = m_r->events[size_t(at)];
         if (role == Qt::ForegroundRole) {
             if (e.flags & dec::ErrorFlags)
                 return theme::errorColor();
@@ -93,7 +130,7 @@ public:
         if (role != Qt::DisplayRole && role != Qt::UserRole)
             return {};
         switch (index.column()) {
-        case CIndex: return index.row() + 1;
+        case CIndex: return at + 1; // the event's own number, whatever the filter
         case CTime: return QString::number(m_r->timeOf(e.start) * m_scale, 'f', m_scale == 1.0 ? 6 : 3);
         case CDur: return duration(double(e.end - e.start) * m_r->dt);
         case CType: return QString::fromStdString(m_r->textOf(e).type);
@@ -116,56 +153,35 @@ public:
     }
 
 private:
+    // Text search over Type, Data and Flags; errors only: the events the
+    // status line counts as errors (dec::ErrorFlags, shown in the error colour).
+    void rebuild()
+    {
+        m_rows.clear();
+        if (!m_r || !filtered())
+            return;
+        const auto &ev = m_r->events;
+        for (size_t i = 0; i < ev.size(); ++i) {
+            const dec::Event &e = ev[i];
+            if (m_errors && !(e.flags & dec::ErrorFlags))
+                continue;
+            if (!m_text.isEmpty()) {
+                const dec::Text t = m_r->textOf(e);
+                const QString hay =
+                    QString::fromStdString(t.type + " " + t.data + " " + dec::flagText(e.flags));
+                if (!hay.contains(m_text, Qt::CaseInsensitive))
+                    continue;
+            }
+            m_rows.push_back(int(i));
+        }
+    }
+
     std::shared_ptr<const dec::Result> m_r;
-    double m_scale = 1e3;
-    QString m_unit = QStringLiteral("ms");
-};
-
-// Text search over Type, Data and Flags, and an errors-only switch.
-class DecodeFilter : public QSortFilterProxyModel {
-public:
-    using QSortFilterProxyModel::QSortFilterProxyModel;
-    void setText(const QString &t)
-    {
-        refilter([&] { m_text = t.trimmed(); });
-    }
-    void setErrorsOnly(bool on)
-    {
-        refilter([&] { m_errors = on; });
-    }
-    bool active() const { return m_errors || !m_text.isEmpty(); }
-
-protected:
-    bool filterAcceptsRow(int row, const QModelIndex &) const override
-    {
-        const auto *m = static_cast<const DecodeModel *>(sourceModel());
-        const dec::Result *r = m ? m->result() : nullptr;
-        if (!r || row >= int(r->events.size()))
-            return false;
-        const dec::Event &e = r->events[size_t(row)];
-        if (m_errors && !(e.flags & (dec::ErrorFlags | dec::Partial)))
-            return false;
-        if (m_text.isEmpty())
-            return true;
-        const dec::Text t = r->textOf(e);
-        const QString hay = QString::fromStdString(t.type + " " + t.data + " " + dec::flagText(e.flags));
-        return hay.contains(m_text, Qt::CaseInsensitive);
-    }
-
-private:
-    template <class F> void refilter(F change)
-    {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
-        beginFilterChange();
-        change();
-        endFilterChange(QSortFilterProxyModel::Direction::Rows);
-#else
-        change();
-        invalidateFilter();
-#endif
-    }
+    std::vector<int> m_rows; // event indices, ascending; used when filtered()
     QString m_text;
     bool m_errors = false;
+    double m_scale = 1e3;
+    QString m_unit = QStringLiteral("ms");
 };
 
 // ---- panel ----
@@ -206,26 +222,6 @@ const ProtoDefault kDefaults[] = {
     {1, {{"OUT", 0, true, 1.65, false}, {}}},
 };
 
-// Low and high levels of a record: the 2nd and 98th percentiles of up to 64K
-// evenly spread points (spikes and ringing do not move them).
-void levels(const std::vector<float> &v, float &lo, float &hi)
-{
-    std::vector<float> s;
-    const size_t step = std::max<size_t>(1, v.size() / 65536);
-    s.reserve(v.size() / step + 1);
-    for (size_t i = 0; i < v.size(); i += step)
-        s.push_back(v[i]);
-    if (s.empty()) {
-        lo = hi = 0.0f;
-        return;
-    }
-    const size_t a = s.size() * 2 / 100, b = s.size() * 98 / 100;
-    std::nth_element(s.begin(), s.begin() + a, s.end());
-    lo = s[a];
-    std::nth_element(s.begin(), s.begin() + std::min(b, s.size() - 1), s.end());
-    hi = s[std::min(b, s.size() - 1)];
-}
-
 QString pointsText(int n)
 {
     return n >= 1024 && n % 1024 == 0 ? QStringLiteral("%1K").arg(n / 1024) : QString::number(n);
@@ -252,7 +248,10 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
         auto *h = new QHBoxLayout(w);
         h->setContentsMargins(0, 0, 0, 0);
         row.source = new QComboBox;
-        row.source->addItems({QStringLiteral("CH1"), QStringLiteral("CH2"), QStringLiteral("CH1 - CH2")});
+        // Display names: which input each one is follows the channel swap (sourceVolts()).
+        const QString n1 = theme::channelName(theme::physicalChannel(0));
+        const QString n2 = theme::channelName(theme::physicalChannel(1));
+        row.source->addItems({n1, n2, QStringLiteral("%1 - %2").arg(n1, n2)});
         row.autoThr = new QCheckBox(tr("Auto"));
         row.autoThr->setToolTip(tr("Threshold half way between the record's low and high levels"));
         row.thr = new QDoubleSpinBox;
@@ -306,6 +305,7 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
     m_search->setPlaceholderText(tr("Search type, data, flags"));
     m_search->setClearButtonEnabled(true);
     m_errorsOnly = new QCheckBox(tr("Errors only"));
+    m_errorsOnly->setToolTip(tr("Only the events the status line counts as errors"));
     m_export = new QPushButton(tr("Export CSV..."));
     m_export->setEnabled(false);
     find->addWidget(m_search, 1);
@@ -314,10 +314,8 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
     root->addLayout(find);
 
     m_model = new DecodeModel(this);
-    m_filter = new DecodeFilter(this);
-    m_filter->setSourceModel(m_model);
     m_table = new QTableView;
-    m_table->setModel(m_filter);
+    m_table->setModel(m_model);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
     m_table->setWordWrap(false);
@@ -331,10 +329,42 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
     connect(m_proto, qOverload<int>(&QComboBox::currentIndexChanged), this, &DecoderPanel::protocolChanged);
     connect(m_decode, &QPushButton::clicked, this, &DecoderPanel::decodeNow);
     connect(m_export, &QPushButton::clicked, this, &DecoderPanel::exportCsv);
-    connect(m_search, &QLineEdit::textChanged, this, [this](const QString &t) { m_filter->setText(t); });
-    connect(m_errorsOnly, &QCheckBox::toggled, this, [this](bool on) { m_filter->setErrorsOnly(on); });
+    // The search filters once the typing pauses; an edited option decodes
+    // the held record again the same way.
+    m_searchTimer = new QTimer(this);
+    m_searchTimer->setSingleShot(true);
+    m_searchTimer->setInterval(150);
+    connect(m_searchTimer, &QTimer::timeout, this, &DecoderPanel::applyFilter);
+    connect(m_search, &QLineEdit::textChanged, m_searchTimer, qOverload<>(&QTimer::start));
+    connect(m_errorsOnly, &QCheckBox::toggled, this, &DecoderPanel::applyFilter);
+    m_optionTimer = new QTimer(this);
+    m_optionTimer->setSingleShot(true);
+    m_optionTimer->setInterval(250);
+    connect(m_optionTimer, &QTimer::timeout, this, &DecoderPanel::optionsChanged);
+    for (auto &row : m_lines) {
+        watch(row.source);
+        watch(row.autoThr);
+        watch(row.thr);
+        watch(row.invert);
+    }
+    for (QComboBox *b : {m_baud, m_parity, m_stop, m_order, m_spiMode, m_spiOrder, m_canRate, m_canDataRate,
+                         m_linBaud, m_linChecksum, m_mbBaud, m_mbParity, m_mbStop, m_wsTiming})
+        watch(b);
+    for (QSpinBox *b : {m_dataBits, m_spiBits, m_mdioWindow})
+        watch(b);
+    for (QDoubleSpinBox *b : {m_spiGap, m_canSp, m_canDataSp, m_mbTol})
+        watch(b);
+    watch(m_dmxTiming);
+    connect(m_auto, &QCheckBox::toggled, this, [this](bool on) {
+        if (on && m_haveRec && !m_result && isVisible())
+            decodeNow(); // a record was waiting for the Decode button
+    });
+    // A row zooms the waveform to its event when it becomes the current row
+    // (keys too) and on every click, also on the row that already is: the
+    // way back to an event after panning away from it.
     connect(m_table->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
-            &DecoderPanel::selectionChanged);
+            [this](const QModelIndex &row) { showRow(row); });
+    connect(m_table, &QTableView::clicked, this, &DecoderPanel::showRow);
     connect(m_depth, qOverload<int>(&QComboBox::activated), this, [this](int i) {
         emit wantSet(QStringLiteral("ACQ:MDEP %1").arg(m_depth->itemData(i).toInt()));
     });
@@ -343,6 +373,35 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
 }
 
 DecoderPanel::~DecoderPanel() = default;
+
+template <class W> void DecoderPanel::watch(W *w)
+{
+    auto edited = [this] { m_optionTimer->start(); };
+    if constexpr (std::is_same_v<W, QComboBox>)
+        connect(w, &QComboBox::currentTextChanged, this, edited); // an editable box's typed text too
+    else if constexpr (std::is_same_v<W, QCheckBox>)
+        connect(w, &QCheckBox::toggled, this, edited);
+    else
+        connect(w, qOverload<decltype(w->value())>(&W::valueChanged), this, edited);
+}
+
+void DecoderPanel::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    if (event->spontaneous())
+        return; // the window came back from the task bar: nothing changed
+    if (m_result)
+        emit decoded(m_result, m_resultCh);
+    else if (m_haveRec && m_auto->isChecked())
+        decodeNow(); // a record came while the panel was away
+}
+
+void DecoderPanel::hideEvent(QHideEvent *event)
+{
+    QWidget::hideEvent(event);
+    if (!event->spontaneous())
+        emit decoded(nullptr, 0); // off the waveform; the table keeps its result
+}
 
 void DecoderPanel::buildPages()
 {
@@ -395,11 +454,13 @@ void DecoderPanel::buildPages()
     m_spiOrder->addItems({tr("MSB first"), tr("LSB first")});
     g->addRow(tr("Bit order"), m_spiOrder);
     m_spiGap = new QDoubleSpinBox;
-    m_spiGap->setRange(0.001, 100000.0);
+    m_spiGap->setRange(0.0, 100000.0);
     m_spiGap->setDecimals(3);
-    m_spiGap->setValue(10.0);
+    m_spiGap->setSpecialValueText(tr("Auto"));
+    m_spiGap->setValue(0.0);
     m_spiGap->setSuffix(QStringLiteral(" us"));
-    m_spiGap->setToolTip(tr("No chip select channel: a clock pause this long starts a new word"));
+    m_spiGap->setToolTip(tr("No chip select channel: a clock pause this long starts a new word. "
+                            "Auto (0): 1.5 periods of the clock"));
     g->addRow(tr("Word gap"), m_spiGap);
     m_pages->addWidget(spi);
     m_pageOf[PSpi] = spi;
@@ -482,6 +543,15 @@ void DecoderPanel::buildPages()
     m_mbStop->addItems({QStringLiteral("1"), QStringLiteral("1.5"), QStringLiteral("2")});
     m_mbStop->setToolTip(tr("No parity: the specification asks for 2 stop bits"));
     ml->addRow(tr("Stop bits"), m_mbStop);
+    m_mbTol = new QDoubleSpinBox;
+    m_mbTol->setRange(0.0, dec::modbus::ClockToleranceMax * 100.0);
+    m_mbTol->setDecimals(1);
+    m_mbTol->setSingleStep(0.5);
+    m_mbTol->setValue(2.0);
+    m_mbTol->setSuffix(QStringLiteral(" %"));
+    m_mbTol->setToolTip(tr("Sender clock error allowed when timing the t1.5 and t3.5 silences "
+                           "(the specification lets a receiver accept 2 %)"));
+    ml->addRow(tr("Clock tolerance"), m_mbTol);
     m_pages->addWidget(mb);
     m_pageOf[PModbus] = mb;
 
@@ -503,9 +573,17 @@ void DecoderPanel::buildPages()
     m_pages->addWidget(md);
     m_pageOf[PMdio] = md;
 
-    auto *ws = new QLabel(tr("One event per LED (G R B as sent), numbered from each reset "
-                             "(50 us low). Needs 12.5 MS/s or more."));
-    ws->setWordWrap(true);
+    auto *ws = new QWidget;
+    auto *wl = new QFormLayout(ws);
+    wl->setContentsMargins(0, 0, 0, 0);
+    wl->setLabelAlignment(Qt::AlignRight);
+    m_wsTiming = new QComboBox;
+    m_wsTiming->addItems({tr("WS2812 / WS2812B (reset 50 us)"), tr("WS2812B-V5 (reset 280 us)")});
+    wl->addRow(tr("Timing"), m_wsTiming);
+    auto *wsInfo = new QLabel(tr("One event per LED (G R B as sent), numbered from each reset. "
+                                 "Needs 12.5 MS/s or more."));
+    wsInfo->setWordWrap(true);
+    wl->addRow(wsInfo);
     m_pages->addWidget(ws);
     m_pageOf[PWs2812] = ws;
 
@@ -550,32 +628,79 @@ void DecoderPanel::protocolChanged()
     }
     // The last result belongs to the old protocol: decode the held record
     // again, or clear it.
-    if (m_haveRec) {
+    if (m_haveRec && isVisible())
         decodeNow();
-    } else {
-        m_result.reset();
-        m_model->setResult(nullptr);
-        m_export->setEnabled(false);
-        m_notes->hide();
-        emit decoded(nullptr, 0);
+    else
+        clearResult();
+    m_optionTimer->stop(); // the defaults set above are not edits
+}
+
+void DecoderPanel::optionsChanged()
+{
+    if (!m_haveRec || !isVisible())
+        return; // decoded with the new options when a record comes or the panel shows
+    if (m_auto->isChecked()) {
+        decodeNow();
+    } else if (m_result) {
+        // Not this record decoded with these options any more.
+        clearResult();
+        updateStatus(tr("Options changed: press Decode."));
     }
+}
+
+void DecoderPanel::channelsRelabeled()
+{
+    // CH1 and CH2 now name the other inputs: a result read from the old ones is gone.
+    if (m_haveRec && isVisible() && m_auto->isChecked()) {
+        decodeNow();
+    } else if (m_result) {
+        clearResult();
+        updateStatus(tr("Channels swapped: press Decode."));
+    }
+}
+
+void DecoderPanel::clearResult()
+{
+    const bool had = bool(m_result);
+    m_result.reset();
+    m_resultCh = 0;
+    if (had || m_model->result())
+        m_model->setResult(nullptr);
+    m_export->setEnabled(false);
+    m_notes->hide();
+    emit decoded(nullptr, 0);
 }
 
 void DecoderPanel::setRecord(const WaveFrame &rec)
 {
-    if (rec.running || !rec.full)
-        return; // the overview while running: an envelope, not samples
+    if (rec.running) {
+        // The overview while running: the scope acquires again, and the
+        // stopped record the result came from is gone from the meter and
+        // from the waveform.
+        if (m_haveRec) {
+            m_haveRec = false;
+            m_rec = WaveFrame{};
+            clearResult();
+            updateStatus(tr("Stop or Single the scope to decode its whole record."));
+        }
+        return;
+    }
+    if (!rec.full)
+        return;
     m_rec = rec;
     m_haveRec = true;
     QString why;
     if (!usableRecord(&why)) {
+        clearResult(); // the last result is of another record
         updateStatus(why);
         return;
     }
-    if (m_auto->isChecked())
+    if (m_auto->isChecked() && isVisible()) {
         decodeNow();
-    else
+    } else {
+        clearResult();
         updateStatus(tr("New record held: press Decode."));
+    }
 }
 
 void DecoderPanel::setState(const DeviceState &s)
@@ -588,12 +713,8 @@ void DecoderPanel::reset()
 {
     m_haveRec = false;
     m_rec = WaveFrame{};
-    m_result.reset();
-    m_model->setResult(nullptr);
-    m_export->setEnabled(false);
-    m_notes->hide();
+    clearResult();
     updateStatus(tr("Stop or Single the scope to decode its whole record."));
-    emit decoded(nullptr, 0);
 }
 
 void DecoderPanel::updateDepth()
@@ -635,30 +756,50 @@ bool DecoderPanel::usableRecord(QString *why) const
 bool DecoderPanel::sourceVolts(int source, std::vector<float> &out, QString *why) const
 {
     auto has = [&](int c) { return m_rec.ch[c].valid && !m_rec.ch[c].v.isEmpty(); };
+    // The inputs the names CH1 and CH2 stand for (they swap with the meter's screen).
+    const int c1 = theme::physicalChannel(0), c2 = theme::physicalChannel(1);
     if (source == SCh1 || source == SCh2) {
-        const int c = source == SCh1 ? 0 : 1;
+        const int c = source == SCh1 ? c1 : c2;
         if (!has(c)) {
-            *why = tr("CH%1 is not in the held record: switch it on and capture again.").arg(c + 1);
+            *why = tr("%1 is not in the held record: switch it on and capture again.").arg(theme::channelName(c));
             return false;
         }
         out.assign(m_rec.ch[c].v.cbegin(), m_rec.ch[c].v.cend());
         return true;
     }
     if (!has(0) || !has(1)) {
-        *why = tr("CH1 - CH2 needs both channels in the held record.");
+        *why = tr("%1 - %2 needs both channels in the held record.")
+                   .arg(theme::channelName(c1), theme::channelName(c2));
         return false;
     }
-    const auto &a = m_rec.ch[0].v, &b = m_rec.ch[1].v;
+    const auto &a = m_rec.ch[c1].v, &b = m_rec.ch[c2].v;
     const size_t n = size_t(std::min(a.size(), b.size()));
     out = dec::difference(a.constData(), b.constData(), n);
     return true;
 }
 
+bool DecoderPanel::rateOf(const QComboBox *box, const QString &what, double &out, QString *why) const
+{
+    bool ok = false;
+    out = box->currentText().trimmed().toDouble(&ok);
+    if (ok && std::isfinite(out) && out > 0.0)
+        return true;
+    *why = tr("%1 \"%2\" is not a number above 0.").arg(what, box->currentText());
+    return false;
+}
+
 void DecoderPanel::decodeNow()
 {
+    m_optionTimer->stop(); // this decode takes the options as they are now
+    // Any way out without a result leaves none: the last one is of another
+    // record, protocol or set of options.
     QString why;
-    if (!usableRecord(&why)) {
+    auto fail = [&] {
+        clearResult();
         updateStatus(why);
+    };
+    if (!usableRecord(&why)) {
+        fail();
         return;
     }
     const int p = m_proto->currentIndex();
@@ -670,15 +811,16 @@ void DecoderPanel::decodeNow()
         const LineRow &row = m_lines[i];
         std::vector<float> v;
         if (!sourceVolts(row.source->currentIndex(), v, &why)) {
-            updateStatus(why);
+            fail();
             return;
         }
         float lo = 0.0f, hi = 0.0f;
-        levels(v, lo, hi);
+        dec::levels(v.data(), v.size(), lo, hi);
         const float swing = hi - lo;
         float thr = float(row.thr->value());
         if (row.autoThr->isChecked()) {
             thr = (lo + hi) / 2.0f;
+            const QSignalBlocker quiet(row.thr); // shown, not an edit
             row.thr->setValue(thr);
         }
         // Hysteresis: a tenth of the swing, at least 20 mV.
@@ -697,7 +839,10 @@ void DecoderPanel::decodeNow()
     case PRs232:
     case PRs485: {
         dec::UartOptions o;
-        o.baud = m_baud->currentText().toDouble();
+        if (!rateOf(m_baud, tr("Baud"), o.baud, &why)) {
+            fail();
+            return;
+        }
         o.dataBits = m_dataBits->value();
         o.parity = dec::Parity(m_parity->currentIndex());
         o.stopBits = m_stop->currentIndex() == 0 ? 1.0 : m_stop->currentIndex() == 1 ? 1.5 : 2.0;
@@ -720,16 +865,22 @@ void DecoderPanel::decodeNow()
     }
     case PCan: {
         dec::CanOptions o;
-        o.bitrate = m_canRate->currentText().toDouble();
+        if (!rateOf(m_canRate, tr("Bit rate"), o.bitrate, &why) ||
+            !rateOf(m_canDataRate, tr("FD data rate"), o.dataBitrate, &why)) {
+            fail();
+            return;
+        }
         o.samplePoint = int(std::lround(m_canSp->value() * 10.0));
-        o.dataBitrate = m_canDataRate->currentText().toDouble();
         o.dataSamplePoint = int(std::lround(m_canDataSp->value() * 10.0));
         dec::decodeCan(lines[0], dt, o, *r);
         break;
     }
     case PLin: {
         dec::LinOptions o;
-        o.baud = m_linBaud->currentText().toDouble();
+        if (!rateOf(m_linBaud, tr("Baud"), o.baud, &why)) {
+            fail();
+            return;
+        }
         o.checksum = m_linChecksum->currentIndex() == 1   ? dec::LinChecksum::Classic
                      : m_linChecksum->currentIndex() == 2 ? dec::LinChecksum::Enhanced
                                                           : dec::LinChecksum::Auto;
@@ -744,9 +895,13 @@ void DecoderPanel::decodeNow()
     }
     case PModbus: {
         dec::ModbusOptions o;
-        o.baud = m_mbBaud->currentText().toDouble();
+        if (!rateOf(m_mbBaud, tr("Baud"), o.baud, &why)) {
+            fail();
+            return;
+        }
         o.parity = dec::Parity(m_mbParity->currentIndex());
         o.stopBits = m_mbStop->currentIndex() == 0 ? 1.0 : m_mbStop->currentIndex() == 1 ? 1.5 : 2.0;
+        o.clockTolerance = m_mbTol->value() / 100.0;
         dec::decodeModbus(lines[0], dt, o, *r);
         break;
     }
@@ -759,9 +914,12 @@ void DecoderPanel::decodeNow()
         dec::decodeMdio(lines[0], lines[1], dt, o, *r);
         break;
     }
-    case PWs2812:
-        dec::decodeWs2812(lines[0], dt, *r);
+    case PWs2812: {
+        dec::Ws2812Options w;
+        w.timing = m_wsTiming->currentIndex() == 1 ? dec::ws2812::Timing::Ws2812bV5 : dec::ws2812::Timing::Ws2812b;
+        dec::decodeWs2812(lines[0], dt, w, *r);
         break;
+    }
     case PIr:
         dec::decodeIr(lines[0], dt, *r);
         break;
@@ -770,6 +928,8 @@ void DecoderPanel::decodeNow()
     }
     r->t0 = m_rec.ch[ch0].xorig;
     m_result = r;
+    // The strip takes the colour of the first line's input (CH1 for CH1 - CH2).
+    m_resultCh = theme::physicalChannel(m_lines[0].source->currentIndex() == SCh2 ? 1 : 0);
     m_model->setResult(r);
     m_export->setEnabled(!r->events.empty());
     int errors = 0;
@@ -793,20 +953,39 @@ void DecoderPanel::decodeNow()
     }
     m_notes->setText(notes.join(QStringLiteral("\n")));
     m_notes->setVisible(!notes.isEmpty());
-    const int src = m_lines[0].source->currentIndex();
-    emit decoded(r, src == SCh2 ? 1 : 0);
+    if (isVisible())
+        emit decoded(r, m_resultCh);
 }
 
 void DecoderPanel::updateStatus(const QString &text) { m_status->setText(text); }
 
-void DecoderPanel::selectionChanged()
+void DecoderPanel::showRow(const QModelIndex &row)
 {
-    const QModelIndex at = m_filter->mapToSource(m_table->currentIndex());
-    const dec::Result *r = m_model->result();
-    if (!r || !at.isValid() || at.row() >= int(r->events.size()))
+    if (m_quietSelect)
         return;
-    const dec::Event &e = r->events[size_t(at.row())];
+    const dec::Result *r = m_model->result();
+    const int at = row.isValid() ? m_model->eventAt(row.row()) : -1;
+    if (!r || at < 0)
+        return;
+    const dec::Event &e = r->events[size_t(at)];
     emit showSpan(r->timeOf(e.start), r->timeOf(e.end));
+}
+
+void DecoderPanel::applyFilter()
+{
+    m_searchTimer->stop();
+    // The filter resets the model: put the current row back on its event
+    // when the filter keeps it, without zooming the waveform again (typing
+    // in the search box must not move the view).
+    const int event = m_model->eventAt(m_table->currentIndex().row());
+    m_model->setFilter(m_search->text(), m_errorsOnly->isChecked());
+    const int row = m_model->rowOf(event);
+    if (row >= 0) {
+        m_quietSelect = true;
+        m_table->setCurrentIndex(m_model->index(row, 0));
+        m_quietSelect = false;
+        m_table->scrollTo(m_model->index(row, 0), QAbstractItemView::PositionAtCenter);
+    }
 }
 
 void DecoderPanel::exportCsv()

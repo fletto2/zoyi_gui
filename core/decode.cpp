@@ -1,6 +1,7 @@
 #include "decode.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace dec {
@@ -47,6 +48,79 @@ Line digitize(const float *volts, size_t count, float threshold, float hysteresi
         }
     }
     return line;
+}
+
+void levels(const float *volts, size_t count, float &lo, float &hi)
+{
+    lo = hi = 0.0f;
+    // The range of the finite points.
+    float mn = 0.0f, mx = 0.0f;
+    size_t finite = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const float v = volts[i];
+        if (!std::isfinite(v))
+            continue;
+        if (finite == 0 || v < mn)
+            mn = v;
+        if (finite == 0 || v > mx)
+            mx = v;
+        ++finite;
+    }
+    if (finite == 0)
+        return;
+    lo = hi = mn;
+    if (!(mx > mn))
+        return;
+    constexpr int kBins = 1024;
+    // The bin of v in [a, b], or -1 outside it.
+    auto binOf = [](float v, double a, double b) {
+        if (!(double(v) >= a && double(v) <= b)) // also not a number
+            return -1;
+        const int k = int((double(v) - a) / (b - a) * kBins);
+        return k >= kBins ? kBins - 1 : k;
+    };
+    // Pass 1: drop the spikes, `trim` points from each end of the range.
+    std::vector<size_t> hist(kBins, 0);
+    for (size_t i = 0; i < count; ++i) {
+        const int k = binOf(volts[i], mn, mx);
+        if (k >= 0)
+            ++hist[size_t(k)];
+    }
+    const size_t trim = finite / 100000;
+    int first = 0, last = kBins - 1;
+    for (size_t seen = 0; first < last && (seen += hist[size_t(first)]) <= trim;)
+        ++first;
+    for (size_t seen = 0; last > first && (seen += hist[size_t(last)]) <= trim;)
+        --last;
+    const double width = (double(mx) - double(mn)) / kBins;
+    const double a = double(mn) + first * width, b = double(mn) + (last + 1) * width;
+    // Pass 2: the median of each half of [a, b], from a histogram that also
+    // sums its bins so a level comes out as the mean of its median bin.
+    std::fill(hist.begin(), hist.end(), size_t(0));
+    std::vector<double> sum(kBins, 0.0);
+    for (size_t i = 0; i < count; ++i) {
+        const int k = binOf(volts[i], a, b);
+        if (k >= 0) {
+            ++hist[size_t(k)];
+            sum[size_t(k)] += double(volts[i]);
+        }
+    }
+    auto median = [&](int from, int to, float fallback) { // bins [from, to)
+        size_t total = 0;
+        for (int k = from; k < to; ++k)
+            total += hist[size_t(k)];
+        if (total == 0)
+            return fallback;
+        size_t seen = 0;
+        for (int k = from; k < to; ++k) {
+            seen += hist[size_t(k)];
+            if (seen * 2 >= total)
+                return float(sum[size_t(k)] / double(hist[size_t(k)]));
+        }
+        return fallback;
+    };
+    lo = median(0, kBins / 2, float(a));
+    hi = median(kBins / 2, kBins, float(b));
 }
 
 std::vector<float> difference(const float *a, const float *b, size_t count)

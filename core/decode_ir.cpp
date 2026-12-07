@@ -387,9 +387,10 @@ struct IrDecoder {
             leaderOnly(leaderStart, leaderFlags);
         } else if (inBurst && burstKnown && samples - burstStart >= leaderMin) {
             leaderOnly(burstStart, 0);
-        } else if (inBurst) { // a burst the record cuts, outside any frame
-            if (!burstKnown || state == State::Hunt)
-                fragmentCut = true;
+        } else if (inBurst) { // a burst the record cuts, outside any frame: Partial
+            if (burstKnown && state != State::Hunt)
+                fragment(burstStart); // the stray bursts between frames before it keep their own flag
+            fragmentCut = true;
             stray(burstKnown ? burstStart : 0, samples);
         }
         fragment(samples);

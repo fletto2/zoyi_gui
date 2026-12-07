@@ -29,7 +29,8 @@ enum Kind : uint8_t {
     // decode_dmx.cpp for when a packet at the record's end is complete).
     Packet = 2,
     // One data slot. value = slot value, aux = slot number 1..512 (above 512:
-    // FramingError). Flags: FramingError (stop bit low), Partial (cut by the
+    // FramingError). Flags: FramingError (either stop bit low, or the slot
+    // cut by the next break: bits = the data bits read), Partial (cut by the
     // record's end), Ambiguous (read after re-aligning on a framing error:
     // the slot number may be off).
     Slot = 3,

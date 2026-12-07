@@ -119,6 +119,16 @@ $(BUILD)/decode_test: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tes
 test: $(BUILD)/decode_test
 	$(BUILD)/decode_test
 
+# The same tests under AddressSanitizer and UndefinedBehaviorSanitizer: any
+# report stops the run and fails it.
+$(BUILD)/decode_test_asan: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+	  -fno-sanitize-recover=all -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test-asan: $(BUILD)/decode_test_asan
+	$(BUILD)/decode_test_asan
+
 clean:
 	rm -rf $(BUILD)
 
@@ -126,4 +136,4 @@ clean:
 # Moc objects get a .d too: see the note in Makefile.
 -include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
 
-.PHONY: all app zip clean test
+.PHONY: all app zip clean test test-asan

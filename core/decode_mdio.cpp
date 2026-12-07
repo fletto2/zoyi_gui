@@ -23,7 +23,8 @@ void decodeMdio(const Line &mdc, const Line &mdioLine, double dt, const MdioOpti
 
     enum class State { Hunt, Idle, Frame } state = State::Hunt;
     unsigned ones = 0;      // idle bits since the last frame or 0 (255 at most)
-    bool aligned = false;   // 32 ones or a whole frame seen: where a frame starts is known
+    unsigned run = 0;       // ones in a row up to now, in a frame or not (255 at most)
+    bool aligned = false;   // 32 ones in a row seen: where a frame starts is known
     bool idleAfter = true;  // an idle bit since the last frame
     bool fragment = false;
     int64_t fragmentFirst = 0, fragmentLast = 0;
@@ -65,13 +66,19 @@ void decodeMdio(const Line &mdc, const Line &mdioLine, double dt, const MdioOpti
             cur.aux |= phy | reg << 8 | opcode << 16 | start << 18 | ta << 20;
             cur.value = s & 0xFFFFu;
             cur.bits = 16;
-            if (!start)
-                cur.flags |= Note; // ST 00: clause 45
-            else if (opcode != mdio::Read && opcode != mdio::Write)
+            bool known = true, read = false;
+            if (!start) { // ST 00: clause 45, every op code is one
+                cur.flags |= Note;
+                read = opcode == mdio::C45Read || opcode == mdio::C45ReadIncrement;
+            } else if (opcode == mdio::Read || opcode == mdio::Write) {
+                read = opcode == mdio::Read;
+            } else {
+                known = false;
                 cur.flags |= FramingError;
-            else if (opcode == mdio::Read && (ta & 1u))
-                cur.flags |= NoResponse; // the PHY drives the second turnaround bit to 0
-            else if (opcode == mdio::Write && ta != 2u)
+            }
+            if (known && read && (ta & 1u))
+                cur.flags |= NoResponse; // the device drives the second turnaround bit to 0
+            else if (known && !read && ta != 2u)
                 cur.flags |= FramingError;
         } else {
             cur.value = shift; // the first start bit, a 0, is the highest of `bits`
@@ -81,13 +88,18 @@ void decodeMdio(const Line &mdc, const Line &mdioLine, double dt, const MdioOpti
     };
     // One bit latched at `at`.
     auto bit = [&](bool value, int64_t at, bool ambiguous) {
+        run = value ? std::min(run + 1, 255u) : 0;
         if (state != State::Frame) {
+            // 32 ones in a row: no frame holds that many (28 at most: an
+            // unanswered read of register 1Fh of PHY 1Fh), so the line is
+            // idle, also when the first of them were read as the end of a
+            // frame that began on the wrong bit.
+            if (run >= mdio::PreambleBits)
+                aligned = true;
             if (value) {
                 idleAfter = true;
                 if (ones < 255)
                     ++ones;
-                if (ones >= mdio::PreambleBits)
-                    aligned = true; // 32 ones: no frame can be in progress
                 if (state == State::Hunt) { // the first idle bit
                     stray(at);
                     pushFragment();
@@ -120,8 +132,7 @@ void decodeMdio(const Line &mdc, const Line &mdioLine, double dt, const MdioOpti
         frameLast = at;
         if (bits == mdio::FrameBits) {
             close(at, 0);
-            state = State::Idle;
-            aligned = true; // a whole frame: the next start is known
+            state = State::Idle; // (a whole frame says nothing of where the next one starts)
             idleAfter = false;
         }
     };
@@ -165,11 +176,20 @@ Text mdioText(const Result &, const Event &e)
     }
     const char d = mdio::direction(e);
     const unsigned st = mdio::startBits(e), op = mdio::op(e), ta = mdio::turnaround(e);
+    if (mdio::clause45(e)) { // the port and device addresses, then what the 16 bits are
+        const char *what = d == 'A' ? "address" : d == 'W' ? "write" : d == 'R' ? "read" : "read+inc";
+        std::snprintf(data, sizeof data, "PRT %02X DEV %02X %s %s  ST 00 OP %u%u TA %u%u pre %u", mdio::phy(e),
+                      mdio::reg(e), what, hex(e.value, 16).c_str(), op >> 1, op & 1u, ta >> 1, ta & 1u,
+                      mdio::preamble(e));
+        std::snprintf(label, sizeof label, "%02X.%02X %c", mdio::phy(e), mdio::reg(e), d);
+        const char *type = d == 'A' ? "C45 address" : d == 'W' ? "C45 write" : d == 'R' ? "C45 read" : "C45 read+inc";
+        return {type, data, label};
+    }
     std::snprintf(data, sizeof data, "PHY %02X reg %02X %s %s  ST 0%u OP %u%u TA %u%u pre %u", mdio::phy(e),
                   mdio::reg(e), d == 'R' ? "read" : d == 'W' ? "write" : "op?", hex(e.value, 16).c_str(), st,
                   op >> 1, op & 1u, ta >> 1, ta & 1u, mdio::preamble(e));
     std::snprintf(label, sizeof label, "%02X:%c%02X", mdio::phy(e), d ? d : '?', mdio::reg(e));
-    const char *type = d == 'R' ? "Read" : d == 'W' ? "Write" : st == 0 ? "Clause 45" : "Frame";
+    const char *type = d == 'R' ? "Read" : d == 'W' ? "Write" : "Frame";
     return {type, data, label};
 }
 

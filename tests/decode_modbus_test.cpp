@@ -478,3 +478,317 @@ TEST(modbus_text)
     bad.flags |= NotChecked;
     CHECK(r.textOf(bad).data.find("CRC not received") != std::string::npos);
 }
+
+namespace {
+// A line built in seconds, so a bit is no whole number of samples. 8E1.
+void character(Signal &s, uint8_t value, double bit)
+{
+    s.hold(false, bit);
+    unsigned ones = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        s.hold((value >> i) & 1, bit);
+        ones += (value >> i) & 1;
+    }
+    s.hold(ones & 1, bit);
+    s.hold(true, bit);
+}
+void frame(Signal &s, const Bytes &bytes, double bit)
+{
+    for (const uint8_t byte : bytes)
+        character(s, byte, bit);
+}
+// The request in two halves with `gap` seconds between them, sent at `sent`
+// Bd, the record's first sample `phase` of a sample early.
+Result halves(double sent, double rate, double gap, double phase, const ModbusOptions &o)
+{
+    const double bit = 1.0 / sent, dt = 1.0 / rate;
+    Signal s;
+    s.hold(true, 5 * 11 * bit + 2e-3 + phase * dt);
+    frame(s, {0x11, 0x03, 0x00, 0x6B}, bit);
+    s.hold(true, gap);
+    frame(s, {0x00, 0x03, 0x76, 0x87}, bit);
+    s.hold(true, 5 * 11 * bit + 2e-3);
+    Result r;
+    decodeModbus(digital(s, dt), dt, o, r);
+    return r;
+}
+} // namespace
+
+// The two gap limits where a bit is no whole number of samples, at every
+// phase of the sample clock: a gap of exactly t1.5 is no error, one of exactly
+// t3.5 ends the frame, and three samples past either limit is past it.
+TEST(modbus_gap_limits_at_fractional_samples_per_bit)
+{
+    const struct {
+        double baud, rate;
+    } rates[] = {{19200, 1e6},     // 52.08 samples a bit: t1.5 is 859.4 samples
+                 {38400, 1.25e6},  // 1.750 ms is 2187.5 samples
+                 {19200, 100e3},   // 5.21 samples a bit: t3.5 is 200.5
+                 {9600, 500e3},
+                 {2400, 125e3},
+                 {115200, 1.25e6}, // 10.85 samples a bit
+                 {4800, 25e3}};
+    for (const auto &c : rates) {
+        ModbusOptions o;
+        o.baud = c.baud;
+        const double dt = 1.0 / c.rate, character = 11.0 / c.baud;
+        const double t15 = c.baud > 19200 ? 750e-6 : 1.5 * character;
+        const double t35 = c.baud > 19200 ? 1750e-6 : 3.5 * character;
+        const struct {
+            double gap;
+            size_t frames;
+            bool timing;
+        } cases[] = {{t15, 1, false}, {t15 + 3 * dt, 1, true}, {t35 - 3 * dt, 1, true}, {t35, 2, false}};
+        for (const auto &k : cases) {
+            int wrong = 0;
+            for (int phase = 0; phase < 32; ++phase) {
+                const Result r = halves(c.baud, c.rate, k.gap, phase / 32.0, o);
+                bool ok = r.events.size() == k.frames;
+                if (ok)
+                    ok = ((r.events[0].flags & TimingError) != 0) == k.timing;
+                if (ok && k.frames == 1) // one frame: the request, its CRC right
+                    ok = r.events[0].count == 5 && !(r.events[0].flags & (CheckError | NotChecked | FramingError));
+                wrong += !ok;
+            }
+            CHECK_EQ(wrong, 0);
+        }
+    }
+}
+
+// Whole frames at rates where a bit is no whole number of samples.
+TEST(modbus_frames_at_fractional_samples_per_bit)
+{
+    const struct {
+        double baud, rate;
+    } rates[] = {{9600, 1e6}, {19200, 250e3}, {57600, 500e3}, {115200, 625e3}, {4800, 25e3}};
+    for (const auto &c : rates) {
+        const double bit = 1.0 / c.baud, dt = 1.0 / c.rate;
+        const double idle = c.baud > 19200 ? 1750e-6 : 38.5 * bit;
+        int wrong = 0;
+        for (int phase = 0; phase < 16; ++phase) {
+            Signal s;
+            s.hold(true, idle + (4 + phase / 16.0) * dt);
+            for (unsigned i = 0; i < 3; ++i) {
+                frame(s, withCrc({uint8_t(0x21 + i), 0x04, uint8_t(phase), 0xA5, 0x00, uint8_t(i)}), bit);
+                s.hold(true, idle + (3 + i) * dt);
+            }
+            ModbusOptions o;
+            o.baud = c.baud;
+            Result r;
+            decodeModbus(digital(s, dt), dt, o, r);
+            bool ok = r.events.size() == 3;
+            for (size_t i = 0; ok && i < 3; ++i) {
+                const Event &e = r.events[i];
+                ok = e.kind == modbus::Frame && !e.flags && e.value == 0x21 + i && e.count == 5 &&
+                     r.payload(e)[1] == phase && r.payload(e)[4] == i;
+            }
+            wrong += !ok;
+        }
+        CHECK_EQ(wrong, 0);
+    }
+}
+
+// Above 19200 Bd t1.5 is 750 us to the sample: 864 samples here.
+TEST(modbus_fixed_inter_character_time_is_750_us)
+{
+    ModbusOptions o;
+    o.baud = 115200;
+    const double dt = 1.0 / 1152000.0;
+    const struct {
+        int64_t gap;
+        bool timing;
+    } cases[] = {{864, false}, {865, false}, {866, true}, {900, true}}; // one sample of tolerance
+    for (const auto &c : cases) {
+        Gen g;
+        g.bit = 10;
+        g.hold(true, 3000);
+        g.frame({0x11, 0x03, 0x00, 0x6B});
+        g.hold(true, c.gap);
+        g.frame({0x00, 0x03, 0x76, 0x87});
+        g.hold(true, 3000);
+        const Result r = decode(g, o, dt);
+        CHECK_EQ(r.events.size(), 1);
+        if (!r.events.empty())
+            CHECK_EQ((r.events[0].flags & TimingError) != 0, c.timing);
+    }
+}
+
+// Before the first frame the idle is counted from the end of the character
+// before it. FEh with even parity ends in nine high bits (seven data bits, the
+// parity bit and the stop bit): counted from the line's last rise, a gap five
+// bits short of t3.5 would pass for one.
+TEST(modbus_first_frame_needs_t35_after_the_character_before_it)
+{
+    const struct {
+        int64_t gap;
+        size_t events; // the fragment, a frame of the two bytes after the gap when it is t3.5, the request
+    } cases[] = {{Char * 5 / 2, 2}, {Char * 7 / 2 - 5 * Bit, 2}, {Char * 7 / 2 - 2, 2}, {Char * 7 / 2, 3}};
+    for (const auto &c : cases) {
+        Gen g;
+        g.hold(true, Char);
+        g.frame({0x03, 0xFE});
+        g.hold(true, c.gap);
+        g.frame({0x76, 0x87});
+        g.idle();
+        const int64_t request = g.points();
+        g.frame(Request);
+        g.idle();
+        const Result r = decode(g);
+        CHECK_EQ(r.events.size(), c.events);
+        if (r.events.size() != c.events)
+            continue;
+        CHECK(r.events[0].kind == modbus::Fragment);
+        CHECK_EQ(r.events[0].start, Char);
+        CHECK_EQ(r.events.back().start, request);
+        checkRequest(r, r.events.back());
+        if (c.events == 3) { // two bytes with t3.5 on both sides: a frame, too short
+            CHECK(r.events[1].kind == modbus::Frame);
+            CHECK_EQ(r.events[1].aux, 2);
+            CHECK(r.events[1].flags & FramingError);
+        }
+    }
+}
+
+// A break that begins t3.5 or more after a frame ends it whole; one that
+// begins sooner is a FramingError of that frame.
+TEST(modbus_break_after_the_silent_interval_ends_the_frame)
+{
+    const struct {
+        int64_t gap;
+        bool whole;
+    } cases[] = {{Char * 7 / 2, true}, {Char * 5, true}, {Char * 2, false}};
+    for (const auto &c : cases) {
+        Gen g;
+        g.idle();
+        g.frame(Request);
+        g.hold(true, c.gap);
+        g.hold(false, 2 * Char); // a break
+        g.idle();
+        const Result r = decode(g);
+        CHECK_EQ(r.events.size(), 1);
+        if (r.events.size() != 1)
+            continue;
+        if (c.whole) {
+            checkRequest(r, r.events[0]);
+            CHECK_EQ(r.events[0].end, 12 * Char);
+        } else {
+            CHECK(r.events[0].flags & FramingError);
+        }
+    }
+}
+
+// The line falls a quarter of a bit before the record's end: a START too
+// short for decodeUart to read. The frame before it is whole when the line
+// was silent for t3.5 up to that fall, cut when it was not.
+TEST(modbus_line_low_at_the_record_end)
+{
+    Gen whole;
+    whole.idle();
+    whole.frame(Request);
+    whole.idle(); // 4 characters
+    whole.hold(false, Bit / 4);
+    const Result r = decode(whole);
+    CHECK_EQ(r.events.size(), 1);
+    if (r.events.size() == 1)
+        checkRequest(r, r.events[0]);
+
+    Gen cut;
+    cut.idle();
+    cut.frame(Request);
+    cut.hold(true, 3 * Char);
+    cut.hold(false, Bit / 4);
+    const Result rc = decode(cut);
+    CHECK_EQ(rc.events.size(), 1);
+    if (rc.events.size() == 1) {
+        CHECK_EQ(rc.events[0].flags & (Partial | NotChecked), Partial | NotChecked);
+        CHECK_EQ(rc.events[0].count, 7);
+    }
+
+    // The silence is counted up to the fall, not up to the record's end: the
+    // fall comes 3 samples short of t3.5 and the record ends 2 samples past it.
+    Gen late;
+    late.idle();
+    late.frame(Request);
+    late.hold(true, 7 * Char / 2 - 3);
+    late.hold(false, Bit / 4);
+    const Result rl = decode(late);
+    CHECK_EQ(rl.events.size(), 1);
+    if (rl.events.size() == 1) {
+        CHECK_EQ(rl.events[0].flags & (Partial | NotChecked), Partial | NotChecked);
+        CHECK_EQ(rl.events[0].count, 7);
+    }
+}
+
+// The record ends inside a frame's first character: a frame of no bytes,
+// Partial, so the activity at the record's end is not left without an event.
+TEST(modbus_record_ends_in_a_frame_first_character)
+{
+    Gen g;
+    g.idle();
+    g.frame(Request);
+    g.idle();
+    const int64_t start = g.points();
+    g.hold(false, Bit);     // START
+    g.hold(true, 3 * Bit);  // three data bits, then the record ends
+    const Result r = decode(g);
+    CHECK_EQ(r.events.size(), 2);
+    if (r.events.size() != 2)
+        return;
+    checkRequest(r, r.events[0]);
+    const Event &e = r.events[1];
+    CHECK(e.kind == modbus::Frame);
+    CHECK_EQ(e.start, start);
+    CHECK_EQ(e.end, g.points());
+    CHECK_EQ(e.flags, Partial | NotChecked);
+    CHECK_EQ(e.bits, 0);
+    CHECK_EQ(e.aux, 0);
+    CHECK_EQ(e.count, 0);
+    CHECK(r.textOf(e).data == "the record ends in its first character");
+
+    Gen only; // nothing but idle and the cut character
+    only.idle();
+    only.hold(false, Bit);
+    only.hold(true, 3 * Bit);
+    const Result ro = decode(only);
+    CHECK_EQ(ro.events.size(), 1);
+    if (ro.events.size() == 1)
+        CHECK_EQ(ro.events[0].flags, Partial | NotChecked);
+}
+
+// A sender whose clock is 1 % fast replies after its own 3.5 characters:
+// 3.455 of the configured baud rate's, less the 0.01 character its last
+// character ended early. clockTolerance allows for it; the default does not.
+TEST(modbus_clock_tolerance)
+{
+    const double baud = 9600, rate = 1e6;
+    ModbusOptions exact, lenient;
+    exact.baud = lenient.baud = baud;
+    lenient.clockTolerance = 0.02;
+    int merged = 0, split = 0, late = 0, slow = 0, slowAllowed = 0;
+    for (int phase = 0; phase < 16; ++phase) {
+        const double fast = baud * 1.01, character = 11.0 / fast;
+        merged += halves(fast, rate, 3.5 * character, phase / 16.0, exact).events.size() == 1;
+        const Result r = halves(fast, rate, 3.5 * character, phase / 16.0, lenient);
+        split += r.events.size() == 2 && !(r.events[0].flags & TimingError);
+        // 3.3 characters is under t3.5 on any clock within 2 %.
+        const Result l = halves(baud, rate, 3.3 * 11.0 / baud, phase / 16.0, lenient);
+        late += l.events.size() == 1 && (l.events[0].flags & TimingError);
+        // 1.5 characters of a clock 1.5 % slow.
+        const double slowBaud = baud / 1.015;
+        const Result s = halves(slowBaud, rate, 1.5 * 11.0 / slowBaud, phase / 16.0, exact);
+        slow += s.events.size() == 1 && (s.events[0].flags & TimingError);
+        const Result sa = halves(slowBaud, rate, 1.5 * 11.0 / slowBaud, phase / 16.0, lenient);
+        slowAllowed += sa.events.size() == 1 && !(sa.events[0].flags & TimingError);
+    }
+    CHECK_EQ(merged, 16);
+    CHECK_EQ(split, 16);
+    CHECK_EQ(late, 16);
+    CHECK_EQ(slow, 16);
+    CHECK_EQ(slowAllowed, 16);
+
+    ModbusOptions wild = exact; // out of range: held to ClockToleranceMax, a negative one to 0
+    wild.clockTolerance = 10.0;
+    CHECK_EQ(halves(baud, rate, 3.0 * 11.0 / baud, 0, wild).events.size(), 1);
+    wild.clockTolerance = -1.0;
+    CHECK_EQ(halves(baud, rate, 3.5 * 11.0 / baud, 0, wild).events.size(), 2);
+}

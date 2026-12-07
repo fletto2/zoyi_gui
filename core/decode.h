@@ -43,6 +43,15 @@ struct Line {
 // invert swaps the logical levels (an idle-low line read as idle-high).
 Line digitize(const float *volts, size_t count, float threshold, float hysteresis, bool invert = false);
 
+// The low and high levels of a logic signal, for an automatic threshold
+// (their middle) and hysteresis (a share of hi - lo). Each is the median of
+// the points on its side of the middle of the record's range, so it is the
+// level the line rests at however rarely it goes there (one short burst in a
+// long idle record) and ringing or slow edges do not move it. The range
+// leaves out count / 100000 points at each end: lone spikes.
+// A flat record gives lo == hi; an empty one 0, 0.
+void levels(const float *volts, size_t count, float &lo, float &hi);
+
 // a - b, point by point (a differential pair on two channels: RS-485, CAN).
 std::vector<float> difference(const float *a, const float *b, size_t count);
 

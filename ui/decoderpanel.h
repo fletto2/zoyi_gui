@@ -15,12 +15,12 @@ class QPushButton;
 class QSpinBox;
 class QStackedWidget;
 class QTableView;
+class QTimer;
 
 namespace dec {
 struct Result;
 }
 class DecodeModel;
-class DecodeFilter;
 
 // Protocol decoder on the PC. Decodes the meter's whole raw record (the deep
 // fetch FramePump sends when the scope is stopped: WAV:DATA? with WAV:POIN 0,
@@ -29,8 +29,16 @@ class DecodeFilter;
 // ACQ:MDEP sets the record depth (up to 512K points on one channel).
 //
 // Each protocol names its lines (RX; SCL and SDA; ...). A line is CH1, CH2 or
-// CH1 - CH2, digitized at a threshold (Auto: half way between the record's
-// low and high levels) with hysteresis, optionally inverted.
+// CH1 - CH2 (named as everywhere else: theme::channelName, so they follow the
+// channel swap), digitized at a threshold (Auto: half way between the
+// record's low and high levels, dec::levels) with hysteresis, optionally
+// inverted.
+//
+// A result belongs to the stopped record it was decoded from and to nothing
+// else: it is dropped when another record arrives undecoded, when a decode
+// cannot run, and when the scope runs again. The panel decodes only while it
+// is on screen (its dock open and not tabbed away), and only then is its
+// result on the waveform.
 class DecoderPanel : public QWidget {
     Q_OBJECT
 public:
@@ -40,11 +48,16 @@ public:
     void setRecord(const WaveFrame &rec); // FramePump::record
     void setState(const DeviceState &s);  // FramePump::stateChanged (record depth, channels)
     void reset();                         // link closed
+    void channelsRelabeled();             // theme::setChannelsSwapped: CH1 and CH2 changed inputs
 
 signals:
     void wantSet(const QString &cmd);                       // FramePump::sendCommand
     void showSpan(double t0, double t1);                    // WaveView::showSpan
     void decoded(std::shared_ptr<const dec::Result> result, int channel); // WaveView::setDecode
+
+protected:
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
 
 private:
     enum Proto {
@@ -64,18 +77,27 @@ private:
     void buildPages();
     void protocolChanged();
     void decodeNow();
+    void clearResult();   // no result: empty table, nothing on the waveform
+    void optionsChanged(); // an option of the protocol or of a line was edited
+    void applyFilter();
+    void showRow(const QModelIndex &row); // zoom the waveform to a table row
+    template <class W> void watch(W *w);  // an option widget: its edits end in optionsChanged()
     bool usableRecord(QString *why) const;
+    // A rate box's number; false (with *why) when it is not a number above 0.
+    bool rateOf(const QComboBox *box, const QString &what, double &out, QString *why) const;
     // Volts of one source in the held record; false (with *why) when missing.
     bool sourceVolts(int source, std::vector<float> &out, QString *why) const;
     void exportCsv();
-    void selectionChanged();
     void updateDepth();
     void updateStatus(const QString &text);
 
     WaveFrame m_rec;
     bool m_haveRec = false;
     DeviceState m_state;
-    std::shared_ptr<dec::Result> m_result;
+    std::shared_ptr<dec::Result> m_result; // of m_rec, or null
+    int m_resultCh = 0;                    // the input of its first line (the strip's colour)
+    bool m_quietSelect = false;            // the selection is being restored: no zoom
+    QTimer *m_optionTimer = nullptr, *m_searchTimer = nullptr;
 
     QComboBox *m_proto = nullptr;
     QStackedWidget *m_pages = nullptr;
@@ -97,6 +119,9 @@ private:
     QCheckBox *m_dmxTiming = nullptr;
     // Modbus RTU
     QComboBox *m_mbBaud = nullptr, *m_mbParity = nullptr, *m_mbStop = nullptr;
+    QDoubleSpinBox *m_mbTol = nullptr;
+    // WS2812
+    QComboBox *m_wsTiming = nullptr;
     // MDIO
     QSpinBox *m_mdioWindow = nullptr;
 
@@ -108,5 +133,4 @@ private:
     QCheckBox *m_errorsOnly = nullptr;
     QTableView *m_table = nullptr;
     DecodeModel *m_model = nullptr;
-    DecodeFilter *m_filter = nullptr;
 };

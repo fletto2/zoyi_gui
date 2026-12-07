@@ -101,7 +101,9 @@ public:
     void resetPan() { m_runShift = 0.0; m_devLock = false; m_liveDirty = true; } // keep in sync with FramePump::start()
     int cursorMode() const { return m_curMode; }
     // Protocol decoder results (DecoderPanel): a strip of labelled boxes along
-    // the bottom of the plot, only the events in view. nullptr clears it.
+    // the bottom of the plot, only the events in view. nullptr clears it. A
+    // result is of the stopped record on screen: it is refused while the
+    // scope runs and dropped when it runs again.
     void setDecode(std::shared_ptr<const dec::Result> result, int channel);
     // Shows [t0, t1] (trigger-relative s) with some room around it: the
     // decoder table's selected event. Stopped records only.
@@ -258,6 +260,7 @@ private:
     std::shared_ptr<const dec::Result> m_decode;
     int m_decodeCh = 0;
     double m_decodeMaxLen = 0.0; // s, longest event: how far back a box can start and still show
+    double m_decodeTypLen = 0.0; // s, the usual event (median): the zoom that suits the result
     double m_decodeMark0 = 0.0, m_decodeMark1 = -1.0; // selected event, s
     void drawReadout(QPainter &p, const Grid &g); // crosshair t / V box
     void emitCursors();

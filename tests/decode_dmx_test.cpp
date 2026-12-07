@@ -375,3 +375,137 @@ TEST(dmx_realigned_slots_ambiguous)
     for (size_t i = 0; i + 1 < r.events.size(); ++i)
         CHECK(r.events[i].kind != dmx::Slot || r.events[i].aux <= 512);
 }
+
+TEST(dmx_break_found_whatever_the_slots_read)
+{
+    // Breaks come from the line, not from the slot reader. The record starts
+    // at every 0.9 us across the last slots of a packet of arbitrary data,
+    // with no mark or a short one before the next break: a character read
+    // from a data bit's falling edge runs into the break, and the break and
+    // the two packets after it must still come out whole. (A slot reader
+    // that also found the breaks lost about 1 record in 20 here.)
+    int bad = 0, runs = 0;
+    for (double mbb : {0.0, 4.0, 20.0}) {
+        for (uint32_t seed = 1; seed <= 4; ++seed) {
+            uint32_t x = seed * 2654435761u;
+            auto next = [&]() {
+                x = x * 1664525u + 1013904223u;
+                return uint8_t(x >> 24);
+            };
+            std::vector<std::vector<uint8_t>> d(3);
+            DmxGen g;
+            g.mark(50);
+            double second = 0.0;
+            for (int p = 0; p < 3; ++p) {
+                for (int i = 0; i < 11; ++i)
+                    d[size_t(p)].push_back(next());
+                if (p == 1)
+                    second = g.s.t * 1e6;
+                g.packet(0x00, d[size_t(p)]);
+                g.mark(mbb);
+            }
+            g.mark(300);
+            const auto v = g.s.sample(kDt);
+            for (double from = second - 3 * 44; from < second - 1; from += 0.9) {
+                const size_t a = size_t(from * 1e-6 / kDt);
+                Result r;
+                decodeDmx(digitize(v.data() + a, v.size() - a, 1.65f, 0.2f), kDt, DmxOptions{}, r);
+                ++runs;
+                std::vector<const Event *> packets;
+                int breaks = 0;
+                for (const Event &e : r.events) {
+                    breaks += e.kind == dmx::Break;
+                    if (e.kind == dmx::Packet)
+                        packets.push_back(&e);
+                }
+                const bool ok = breaks == 2 && packets.size() == 2 && packets[0]->flags == 0 &&
+                                packets[1]->flags == 0 && payloadOf(r, *packets[0]) == d[1] &&
+                                payloadOf(r, *packets[1]) == d[2];
+                if (!ok && ++bad <= 3)
+                    std::printf("  mbb %.0f seed %u from %.1f us: %d breaks, %zu packets\n", mbb, unsigned(seed),
+                                from, breaks, packets.size());
+            }
+        }
+    }
+    CHECK(runs > 1000);
+    CHECK_EQ(bad, 0);
+}
+
+TEST(dmx_second_stop_bit_and_slot_cut_by_break)
+{
+    DmxGen g;
+    // A slot with its second stop bit low: a framing error on that slot.
+    g.mark(50);
+    g.brk();
+    g.slot(0x00);
+    g.slot(0x11);
+    g.s.hold(false, g.bit); // slot 2 = 0xFF: start bit,
+    g.s.hold(true, 9 * g.bit); // 8 data bits and the first stop bit,
+    g.s.hold(false, g.bit);    // the second stop bit low,
+    g.mark(100);               // then the line rests
+    // A slot cut by the next break after 5 bits: a framing error too, and
+    // not Partial (the record goes on); the break itself is whole.
+    g.brk();
+    g.slot(0x00);
+    g.slot(0x22);
+    g.s.hold(false, g.bit); // start bit
+    g.s.hold(true, 4 * g.bit);
+    g.brk();
+    g.slot(0x00);
+    g.slot(0x33);
+    g.mark(200);
+    Result r;
+    decodeDmx(digital(g.s, kDt), kDt, DmxOptions{}, r);
+    std::vector<const Event *> packets, slots;
+    int breaks = 0;
+    for (const Event &e : r.events) {
+        breaks += e.kind == dmx::Break && e.flags == 0;
+        if (e.kind == dmx::Packet)
+            packets.push_back(&e);
+        if (e.kind == dmx::Slot)
+            slots.push_back(&e);
+    }
+    CHECK_EQ(breaks, 3);
+    CHECK_EQ(packets.size(), 3);
+    CHECK(slots.size() >= 5);
+    if (packets.size() != 3 || slots.size() < 5)
+        return;
+    CHECK_EQ(slots[0]->flags, 0);
+    CHECK_EQ(slots[1]->value, 0xFF);
+    CHECK_EQ(slots[1]->flags, FramingError);
+    CHECK_EQ(packets[0]->flags & FramingError, FramingError);
+    CHECK_EQ(slots[slots.size() - 3]->value, 0x22);
+    CHECK_EQ(slots[slots.size() - 3]->flags, 0);
+    const Event &cut = *slots[slots.size() - 2];
+    CHECK_EQ(cut.flags, FramingError);
+    CHECK(cut.bits < 8);
+    CHECK_EQ(packets[1]->flags, FramingError);
+    CHECK_EQ(packets[1]->aux, 1); // the cut slot is not in the payload
+    CHECK(payloadOf(r, *packets[1]) == std::vector<uint8_t>{0x22});
+    CHECK_EQ(packets[2]->flags, 0);
+    CHECK(payloadOf(r, *packets[2]) == std::vector<uint8_t>{0x33});
+}
+
+TEST(dmx_mark_after_break_of_a_second)
+{
+    // E1.11: a mark after break of 1 s or more is out of limits; just under
+    // is not. 1 MS/s (4 samples a bit) keeps the record small.
+    const double dt = 1e-6;
+    for (double mabUs : {990e3, 1001e3}) {
+        DmxGen g;
+        g.mark(100);
+        g.brk(176.0, mabUs);
+        g.slot(0x00);
+        g.slot(0x42);
+        g.mark(300);
+        Result r;
+        decodeDmx(digital(g.s, dt), dt, DmxOptions{}, r);
+        CHECK_EQ(r.events.size(), 4);
+        if (r.events.size() != 4)
+            continue;
+        CHECK(r.events[1].kind == dmx::Mab);
+        CHECK_EQ(r.events[1].flags, mabUs > 1e6 ? TimingError : 0);
+        CHECK_EQ(r.events[3].value, 0x42);
+        CHECK_EQ(r.events[2].flags, 0);
+    }
+}

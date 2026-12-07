@@ -531,3 +531,121 @@ TEST(lin_sample_rate_notes)
     CHECK_EQ(r0.events.size(), 0);
     CHECK_EQ(r0.notes.size(), 1);
 }
+
+TEST(lin_rate_note_under_8_samples_a_bit)
+{
+    // Under 8 samples a bit the bytes can read wrong (the edges and the rate
+    // measured from the sync are only known to a sample, and the slave's
+    // clock may be 1.5 % off the master's): the record gets a note. Here the
+    // master is 0.5 % fast and the slave 1.5 % slower than it, at 4 samples a
+    // bit: some of the frames do read wrong, and none without the note.
+    const std::vector<uint8_t> d = {0xC7, 0x72, 0x7D, 0xCD, 0x8D, 0xAF, 0xA1};
+    const uint8_t pid = refPid(0x23);
+    auto record = [&](double samplesPerBit, int &wrong, size_t &notes) {
+        const double dt = 1.0 / (19200.0 * samplesPerBit);
+        wrong = 0;
+        notes = 0;
+        for (int lead = 0; lead < 40; ++lead) {
+            LinGen g(19200 * 1.005);
+            g.idle(20 + lead * 0.025); // every phase of the samples against the bits
+            g.header(pid);
+            g.bit = g.bit * 1.015; // the slave answers on its own clock
+            g.response(d, enhancedOf(pid, d));
+            g.idle(15);
+            Result r;
+            decodeLin(digital(g.s, dt), dt, LinOptions{}, r);
+            bool ok = false;
+            for (const Event &e : r.events)
+                if (e.kind == lin::Frame)
+                    ok = e.flags == 0 && e.value == 0x23 && payloadOf(r, e) == d;
+            wrong += !ok;
+            notes += !r.notes.empty();
+        }
+    };
+    int wrong;
+    size_t notes;
+    record(4.0, wrong, notes);
+    CHECK(wrong > 0);
+    CHECK_EQ(notes, 40);
+    record(6.0, wrong, notes);
+    CHECK_EQ(notes, 40);
+    record(8.0, wrong, notes); // enough: all read, no note
+    CHECK_EQ(wrong, 0);
+    CHECK_EQ(notes, 0);
+    record(26.04, wrong, notes);
+    CHECK_EQ(wrong, 0);
+    CHECK_EQ(notes, 0);
+}
+
+TEST(lin_break_minimum_and_frame_budget)
+{
+    const uint8_t pid = refPid(0x15);
+    const uint8_t chk = enhancedOf(pid, {0x33});
+    // A break must be 13 bits: 12.4 is short (TimingError), 13 is not,
+    // wherever the samples fall on the bits (40 phases, at 26 and at 8.6
+    // samples a bit). Both are found, as a slave takes 11 bits or more for a
+    // break.
+    for (double dt : {kDt, 1.0 / (19200 * 8.6)}) {
+        for (double bits : {12.4, 13.0}) {
+            int flagged = 0, frames = 0;
+            for (int lead = 0; lead < 40; ++lead) {
+                LinGen g(19200);
+                g.idle(5 + lead * 0.025);
+                g.brk(bits, 1.0);
+                g.ch(0x55);
+                g.ch(pid);
+                g.response({0x33}, chk);
+                g.idle(10);
+                Result r;
+                decodeLin(digital(g.s, dt), dt, LinOptions{}, r);
+                if (r.events.size() == 3) {
+                    flagged += r.events[0].flags == TimingError;
+                    frames += r.events[2].flags == 0;
+                }
+            }
+            CHECK_EQ(flagged, bits < 13.0 ? 40 : 0);
+            CHECK_EQ(frames, 40);
+        }
+    }
+    // The frame may take 1.4 times its nominal time. One data byte: nominal
+    // 34 + 20 = 54 bits, so 75.6 at most. With a response space of 20 bits
+    // it takes 74 (fine), with 27 it takes 81 = 1.5 times: TimingError.
+    for (double space : {20.0, 27.0}) {
+        LinGen g(19200);
+        g.idle(5);
+        g.header(pid);
+        g.response({0x33}, chk, space);
+        g.idle(10);
+        Result r;
+        decodeLin(digital(g.s, kDt), kDt, LinOptions{}, r);
+        CHECK_EQ(r.events.size(), 3);
+        if (r.events.size() == 3)
+            CHECK_EQ(r.events[2].flags, space > 21.6 ? TimingError : 0);
+    }
+}
+
+TEST(lin_cut_frame_payload_stored_once)
+{
+    // A frame of unknown length that the record cuts: the bytes read are all
+    // payload (the last one is not the checksum), and they are in the
+    // payload pool once, with nothing else.
+    const std::vector<uint8_t> d = {0x11, 0x22, 0x33, 0x44};
+    const uint8_t pid = refPid(0x12);
+    LinGen g(19200);
+    g.idle(5);
+    g.header(pid);
+    g.response(d, enhancedOf(pid, d));
+    g.idle(10);
+    // idle 5, header 34, response space 1, two bytes and a half: cut there.
+    const double total = (5 + 34 + 1 + 25) / 19200.0;
+    Result r;
+    decodeLin(digital(g.s, kDt, total), kDt, LinOptions{}, r);
+    CHECK_EQ(r.events.size(), 3);
+    if (r.events.size() != 3)
+        return;
+    const Event &e = r.events[2];
+    CHECK_EQ(e.flags, Partial | NotChecked);
+    CHECK(payloadOf(r, e) == (std::vector<uint8_t>{0x11, 0x22}));
+    CHECK_EQ(e.data, 0);
+    CHECK_EQ(r.bytes.size(), 2);
+}

@@ -73,7 +73,8 @@ enum Kind : uint8_t {
     // than 2.5 half bits after it: a 15th bit may still come).
     Rc5Frame = 2,
     // Bursts that make no frame: cut by the record's start or end (Partial),
-    // or between frames (FramingError).
+    // or between frames (FramingError). A burst the record's end cuts is a
+    // fragment of its own, Partial, after any stray bursts before it.
     Fragment = 3,
 };
 }

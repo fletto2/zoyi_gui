@@ -1410,6 +1410,7 @@ void MainWindow::applySwap(bool on)
     m_controls->relabelChannels();
     m_meas->relabel();
     m_view->channelsRelabeled(); // the strip follows through its own poll
+    m_decoder->channelsRelabeled(); // CH1 and CH2 are the other inputs now
 }
 
 // One input (ZT702S): CH1 alone, no X-Y or swap; its generator is a logic-level square.

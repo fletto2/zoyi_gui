@@ -8,7 +8,8 @@ struct SpiOptions {
     int mode = 0;            // CPOL = mode >> 1, CPHA = mode & 1
     int bits = 8;            // 4 to 32
     bool msbFirst = true;
-    double gap = 10e-6;      // s of clock idle that ends a word in progress (frame sync)
+    double gap = 0.0;        // s of clock idle that ends a word in progress (frame sync);
+                             // 0 = auto: 1.5 periods of the clock in the record
 };
 
 namespace spi {

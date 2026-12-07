@@ -80,14 +80,23 @@ void decodeModbus(const Line &line, double dt, const ModbusOptions &o, Result &o
     const int pbits = o.parity == Parity::None ? 0 : 1;
     const double stops = o.stopBits < 1.0 ? 1.0 : o.stopBits;
     const double charLen = (1.0 + 8 + pbits + stops) * spb; // samples a character
+    // The two limits in samples, not rounded: a gap is measured from a nominal
+    // end that is no whole sample either, and rounding both ways would eat
+    // into the one sample of tolerance.
     double t15, t35;
     if (o.baud > modbus::FixedTimingAbove) {
-        t15 = double(std::llround(modbus::InterCharacter / dt));
-        t35 = double(std::llround(modbus::InterFrame / dt));
+        t15 = modbus::InterCharacter / dt;
+        t35 = modbus::InterFrame / dt;
     } else {
-        t15 = double(std::llround(1.5 * charLen));
-        t35 = double(std::llround(3.5 * charLen));
+        t15 = 1.5 * charLen;
+        t35 = 3.5 * charLen;
     }
+    // A sender whose clock runs fast by the tolerance ends its character and
+    // its t3.5 that much sooner than the nominal ones the gap is measured
+    // with; a slow one stretches its character and its t1.5.
+    const double tolerance = o.clockTolerance > 0.0 ? std::min(o.clockTolerance, modbus::ClockToleranceMax) : 0.0;
+    const double t35min = (charLen + t35) / (1.0 + tolerance) - charLen;
+    const double t15max = (charLen + t15) * (1.0 + tolerance) - charLen;
 
     enum class State { Hunt, Idle, Frame } state = State::Hunt;
     // At space when the record begins: inside something.
@@ -96,6 +105,7 @@ void decodeModbus(const Line &line, double dt, const ModbusOptions &o, Result &o
     Event frame;
     std::vector<uint8_t> bytes; // every byte of the open frame, the address first
     double lastEnd = 0.0;       // nominal end of the frame's last character
+    double huntEnd = 0.0;       // while hunting: nominal end of the last character, or a break's end
     int64_t lastEndSample = 0;  // ... as its event end
     bool cut = false;           // the record ends inside a character or a break
 
@@ -151,30 +161,37 @@ void decodeModbus(const Line &line, double dt, const ModbusOptions &o, Result &o
     for (const Event &c : chars.events) {
         if (c.kind == uart::Break) {
             if (state == State::Frame) {
-                if (atLeast(double(c.start) - lastEnd, t35)) {
+                if (atLeast(double(c.start) - lastEnd, t35min)) {
                     close(true, c.start);
                 } else {
                     frame.flags |= FramingError;
                     lastEnd = double(c.end);
                     lastEndSample = c.end;
                 }
-            } else if (state == State::Hunt && !fragment) {
-                fragment = true;
-                fragmentFirst = c.start;
+            } else if (state == State::Hunt) {
+                if (!fragment) {
+                    fragment = true;
+                    fragmentFirst = c.start;
+                }
+                huntEnd = double(c.end);
             }
             if (c.flags & Partial)
                 cut = state == State::Frame;
             continue;
         }
         if (state == State::Hunt) {
-            // Idle before this START: since the line last rose, or since sample 0.
+            // Idle before this START: since the character before it ended (its
+            // last bits may be high: the line's last rise is then earlier),
+            // else since the line last rose, or since sample 0.
             const size_t k = line.edgeAtOrAfter(c.start);
             const int64_t rise = k ? edges[k - 1].at : 0;
-            if (!atLeast(double(c.start - rise), t35)) { // not known to be a frame's first START
+            const double idleFrom = std::max(double(rise), huntEnd);
+            if (!atLeast(double(c.start) - idleFrom, t35min)) { // not known to be a frame's first START
                 if (!fragment) {
                     fragment = true;
                     fragmentFirst = c.start;
                 }
+                huntEnd = double(c.start) + charLen;
                 if (c.flags & Partial)
                     break;
                 continue;
@@ -184,13 +201,22 @@ void decodeModbus(const Line &line, double dt, const ModbusOptions &o, Result &o
         }
         if (state == State::Frame) {
             const double gap = double(c.start) - lastEnd;
-            if (atLeast(gap, t35))
+            if (atLeast(gap, t35min))
                 close(true, c.start);
-            else if (gap > t15 + 1.0)
+            else if (gap > t15max + 1.0)
                 frame.flags |= TimingError;
         }
         if (c.flags & Partial) { // the record ends inside this character: no byte
             cut = state == State::Frame;
+            if (state == State::Idle) { // a frame's first character: a frame of no bytes
+                Event e;
+                e.kind = modbus::Frame;
+                e.start = c.start;
+                e.end = samples;
+                e.bits = 0; // no address
+                e.flags = Partial | NotChecked;
+                out.events.push_back(e);
+            }
             break;
         }
         if (state == State::Idle) {
@@ -218,8 +244,10 @@ void decodeModbus(const Line &line, double dt, const ModbusOptions &o, Result &o
             lastEndSample = samples;
             close(false, samples);
         } else {
-            const bool silent = line.levelAt(samples - 1) && atLeast(double(samples) - lastEnd, t35);
-            close(silent, samples);
+            // The line low at the record's end with no character read: a START
+            // whose middle is past the end. The silence ended where it fell.
+            const int64_t quiet = !edges.empty() && !edges.back().high ? edges.back().at : samples;
+            close(atLeast(double(quiet) - lastEnd, t35min), samples);
         }
     } else if (state == State::Hunt) {
         pushFragment(samples);
@@ -230,6 +258,8 @@ Text modbusText(const Result &r, const Event &e)
 {
     if (e.kind == modbus::Fragment)
         return {"Fragment", "before the first 3.5 characters of idle", ".."};
+    if (!e.bits)
+        return {"Frame", "the record ends in its first character", ".."};
     char buf[64];
     std::string data;
     if (e.value) {

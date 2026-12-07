@@ -8,6 +8,7 @@
 // time, which gives the bit's value.
 #include "decode_ws2812.h"
 
+#include <cmath>
 #include <cstdio>
 
 namespace dec {
@@ -16,44 +17,61 @@ namespace {
 constexpr double T0H = 0.4e-6, T1H = 0.8e-6, HighTolerance = 150e-9, Decide = 0.6e-6, BitTime = 1.25e-6,
                  BitTolerance = 600e-9, Reset = 50e-6;
 constexpr int BitsPerLed = 24;
-constexpr double WantedPoints = 5.0, MinimumPoints = 2.0; // samples in T0H (0.4 us)
+constexpr double WantedPoints = 5.0, MinimumPoints = 2.0; // samples in the nominal T0H
+
+// One part's times, in seconds.
+struct Limits {
+    double highMin, zeroMax, oneMin, highMax; // high time: a 0 is highMin..zeroMax, a 1 oneMin..highMax
+    double decide;                            // a 1 from this high time on
+    double bitMin, bitMax;                    // rise to rise
+    double reset;
+    double zero;                              // the nominal T0H: what the sample rate is judged by
+};
+constexpr Limits Ws2812b = {T0H - HighTolerance, T0H + HighTolerance, T1H - HighTolerance, T1H + HighTolerance,
+                            Decide,              BitTime - BitTolerance, BitTime + BitTolerance, Reset,
+                            T0H};
+// WS2812B-V5/W: T0H 220..380 ns, T1H 580 ns..1 us, T0L and T1L 580 ns..1 us, RES > 280 us.
+constexpr Limits Ws2812bV5 = {220e-9, 380e-9, 580e-9, 1000e-9, 480e-9, 800e-9, 2000e-9, 280e-6, 300e-9};
 // A limit computed as seconds / dt can land a hair off a whole number of
 // samples; a length that close to a limit is taken as on it.
 constexpr double Eps = 1e-6;
 
-bool rateOk(double dt, Result &out)
+bool rateOk(double dt, const Limits &l, Result &out)
 {
-    const double points = T0H / dt;
+    const double points = l.zero / dt;
     if (points >= WantedPoints * (1.0 - 1e-9))
         return true;
     const bool usable = points >= MinimumPoints * (1.0 - 1e-9);
     char t[160];
     std::snprintf(t, sizeof t,
-                  "%.1f samples in a 0.4 us high time: use a faster timebase (12.5 MS/s or more)%s", points,
-                  usable ? "" : "; under 2, nothing decoded");
+                  "%.1f samples in a %.1f us high time: use a faster timebase (%.1f MS/s or more)%s", points,
+                  l.zero * 1e6, WantedPoints / l.zero * 1e-6, usable ? "" : "; under 2, nothing decoded");
     out.notes.push_back(t);
     return usable;
 }
 } // namespace
 
-void decodeWs2812(const Line &line, double dt, Result &out)
+void decodeWs2812(const Line &line, double dt, Result &out) { decodeWs2812(line, dt, Ws2812Options{}, out); }
+
+void decodeWs2812(const Line &line, double dt, const Ws2812Options &o, Result &out)
 {
     out.protocol = "WS2812";
     out.dt = dt;
     out.text = ws2812Text;
     if (!(dt > 0.0) || line.samples <= 0)
         return;
-    if (!rateOk(dt, out))
+    const Limits &l = o.timing == ws2812::Timing::Ws2812bV5 ? Ws2812bV5 : Ws2812b;
+    if (!rateOk(dt, l, out))
         return;
     const int64_t samples = line.samples;
 
     // Limits in samples. One sample of tolerance on every limit but the 0.6 us
     // decision: an edge is only known to a sample.
-    const double resetMin = Reset / dt - 1.0;
-    const double bitShort = (BitTime - BitTolerance) / dt - 1.0, bitLong = (BitTime + BitTolerance) / dt + 1.0;
-    const double highShort = (T0H - HighTolerance) / dt - 1.0, highLong = (T1H + HighTolerance) / dt + 1.0;
-    const double gapLow = (T0H + HighTolerance) / dt, gapHigh = (T1H - HighTolerance) / dt; // 0.55, 0.65 us
-    const double one = Decide / dt;
+    const double resetMin = l.reset / dt - 1.0;
+    const double bitShort = l.bitMin / dt - 1.0, bitLong = l.bitMax / dt + 1.0;
+    const double highShort = l.highMin / dt - 1.0, highLong = l.highMax / dt + 1.0;
+    const double gapLow = l.zeroMax / dt, gapHigh = l.oneMin / dt; // the WS2812B's: 0.55, 0.65 us
+    const double one = l.decide / dt;
 
     bool cycle = false;              // a reset has been seen: LEDs are counted
     bool lowKnown = !line.initial;   // `fall` is where the line went low (or the record began low)
@@ -89,6 +107,7 @@ void decodeWs2812(const Line &line, double dt, Result &out)
             e.start = fragmentFirst;
             e.end = end;
             e.bits = 0;
+            e.aux = uint32_t(std::lround(l.reset * 1e6));
             e.flags = Partial;
             out.events.push_back(e);
         }
@@ -162,9 +181,11 @@ void decodeWs2812(const Line &line, double dt, Result &out)
 
 Text ws2812Text(const Result &r, const Event &e)
 {
-    if (e.kind == ws2812::Fragment)
-        return {"Fragment", "before the first reset (50 us low)", ".."};
     char data[96], label[16];
+    if (e.kind == ws2812::Fragment) {
+        std::snprintf(data, sizeof data, "before the first reset (%u us low)", unsigned(e.aux));
+        return {"Fragment", data, ".."};
+    }
     std::snprintf(label, sizeof label, "%u", unsigned(e.aux));
     const uint8_t *p = r.payload(e);
     if (e.bits == BitsPerLed && e.count == 3) {

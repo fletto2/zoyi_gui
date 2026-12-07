@@ -2,6 +2,8 @@
 
 #include "core/decode.h"
 
+#include <vector>
+
 #include "controldock.h" // fmt::seconds / fmt::volts
 #include "theme.h"
 #include "core/lanczos.h"
@@ -331,8 +333,12 @@ void WaveView::setFrame(const WaveFrame &f)
         return;
     if (f.running && (m_deep || (m_have && !m_frame.running)))
         m_runShift = 0.0; // RUN starts on the device screen (pump does the same)
-    if (f.running)
+    if (f.running) {
         m_deep = false;
+        // The decoder's result is of the stopped record that is gone now.
+        m_decode.reset();
+        m_decodeMark1 = -1.0;
+    }
     // Hold the last good frame while the pump settles a wheel step (a
     // short wait beats a blank or half trace). Guard: after
     // 2 s of unsettled frames take them anyway.
@@ -1176,36 +1182,39 @@ void WaveView::paintEvent(QPaintEvent *event)
             const double ti = roll ? -double(10 - i) * div : t0 + double(i) * div;
             labels[i] = fmtAxisTime(ti, div);
         }
-        // Each label centred on its division line, the end ones pushed inside
-        // the plot; thin to every 2nd, 5th or 10th division until no two
-        // placed labels come closer than kGap (the pushed end labels are what
-        // collide first, so the label width alone is not enough to decide).
-        double lxOf[11];
-        for (int i = 0; i <= 10; ++i) {
-            const double x = g.x + g.w * i / 10.0;
-            const int tw = fm.horizontalAdvance(labels[i]);
-            lxOf[i] = qBound(double(g.x), x - tw / 2.0, double(g.x + g.w - tw));
-        }
+        // Each label is centred on its division line; the two end ones are
+        // pushed inside the plot. Thin to every 2nd, 5th or 10th division
+        // until the centred labels are kGap apart. A pushed end label then
+        // reaches towards its neighbour: only a label it would touch is left
+        // out (its tick stays), so the rest of the axis keeps its labels.
         constexpr double kGap = 8.0;
+        const double divPx = double(g.w) / 10.0;
+        double tw[11], lxOf[11];
+        for (int i = 0; i <= 10; ++i) {
+            tw[i] = fm.horizontalAdvance(labels[i]);
+            lxOf[i] = g.x + divPx * i - tw[i] / 2.0;
+        }
         int step = 10;
         for (int s : {1, 2, 5}) {
             bool fits = true;
             for (int i = s; i <= 10 && fits; i += s)
-                fits = lxOf[i] >= lxOf[i - s] + fm.horizontalAdvance(labels[i - s]) + kGap;
+                fits = lxOf[i] >= lxOf[i - s] + tw[i - s] + kGap;
             if (fits) {
                 step = s;
                 break;
             }
         }
+        lxOf[0] = g.x;
+        lxOf[10] = g.x + g.w - tw[10];
         for (int i = 0; i <= 10; i += step) {
-            const double x = g.x + g.w * i / 10.0;
+            const double x = g.x + divPx * i;
             p.setPen(QPen(QColor(0x3b, 0x50, 0x6e), 1.0));
             p.drawLine(QPointF(x, g.y - 3), QPointF(x, g.y));
-            const int tw = fm.horizontalAdvance(labels[i]);
-            const double lx = lxOf[i];
+            const bool inner = i > 0 && i < 10;
+            if (inner && (lxOf[i] < lxOf[0] + tw[0] + kGap || lxOf[i] + tw[i] + kGap > lxOf[10]))
+                continue; // an end label is in its place
             p.setPen(QColor(0x94, 0xa3, 0xb8));
-            p.drawText(QRectF(lx, 2, tw + 2, 14), Qt::AlignLeft | Qt::AlignVCenter,
-                       labels[i]);
+            p.drawText(QRectF(lxOf[i], 2, tw[i] + 2, 14), Qt::AlignLeft | Qt::AlignVCenter, labels[i]);
         }
     }
 
@@ -1845,13 +1854,30 @@ void WaveView::leaveEvent(QEvent *event)
 
 void WaveView::setDecode(std::shared_ptr<const dec::Result> result, int channel)
 {
+    // A result is of the stopped record on screen: none while the scope runs.
+    if (result && (!m_have || m_frame.running))
+        result.reset();
     m_decode = std::move(result);
     m_decodeCh = qBound(0, channel, 1);
     m_decodeMaxLen = 0.0;
+    m_decodeTypLen = 0.0;
     m_decodeMark1 = -1.0;
-    if (m_decode)
-        for (const dec::Event &e : m_decode->events)
-            m_decodeMaxLen = qMax(m_decodeMaxLen, double(e.end - e.start) * m_decode->dt);
+    if (m_decode && !m_decode->events.empty()) {
+        // The longest event, and the usual length of one with a value (the
+        // median): a byte or a frame, not the one-sample marks around them
+        // (an I2C START). With no such event, the median of them all.
+        std::vector<int64_t> len, all;
+        len.reserve(m_decode->events.size());
+        for (const dec::Event &e : m_decode->events) {
+            const int64_t n = e.end - e.start;
+            m_decodeMaxLen = qMax(m_decodeMaxLen, double(n) * m_decode->dt);
+            (e.bits > 0 ? len : all).push_back(n);
+        }
+        std::vector<int64_t> &use = len.empty() ? all : len;
+        const auto mid = use.begin() + std::ptrdiff_t(use.size() / 2);
+        std::nth_element(use.begin(), mid, use.end());
+        m_decodeTypLen = double(*mid) * m_decode->dt;
+    }
     update();
 }
 
@@ -1862,11 +1888,17 @@ void WaveView::showSpan(double t0, double t1)
     m_decodeMark0 = t0;
     m_decodeMark1 = t1;
     const double len = qMax(t1 - t0, 1e-12);
-    // Keep the zoom when the event fits with room to spare, else zoom out to it.
-    if (m_span <= 0.0 || len > m_span * 0.8)
+    // Keep the zoom when the event fits with room to spare, else zoom out to
+    // it. Zoom in on an event far smaller than the view, but to no less than
+    // a usual event would get: a one-sample mark (an I2C START) is shown
+    // among the bytes around it, not as 40 samples of a flat line.
+    if (m_span <= 0.0 || len > m_span * 0.8) {
         m_span = len * 4.0;
-    else if (len * 200.0 < m_span)
-        m_span = qMax(len * 20.0, m_frame.baseInt * 40.0);
+    } else if (len * 200.0 < m_span) {
+        const double want = qMax(qMax(len, m_decodeTypLen) * 20.0, m_frame.baseInt * 40.0);
+        if (want < m_span)
+            m_span = want;
+    }
     m_center = (t0 + t1) / 2.0;
     clampView();
     if (!m_deep)
@@ -1879,6 +1911,8 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
 {
     if (!m_decode || m_decode->events.empty() || m_span <= 0.0 || g.w <= 0)
         return;
+    if (!m_have || m_frame.running)
+        return; // events of a stopped record: not over live traces
     const dec::Result &r = *m_decode;
     const double t0 = m_center - m_span / 2.0, t1 = t0 + m_span;
     const double pxPerS = double(g.w) / m_span;
@@ -1897,6 +1931,12 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
     const QColor base = theme::channelColor(m_decodeCh);
     int drawn = 0;
     double lastRight = -1e9;
+    // Marks: events with no value that are too short to box at any useful
+    // zoom (an I2C START or STOP is one sample). Once the usual event is wide
+    // enough to carry its label, a mark gets a small flag above the lane.
+    const bool showFlags = m_decodeTypLen * pxPerS >= 14.0;
+    const int flagH = 12;
+    double lastFlagRight = -1e9;
     p.save();
     p.setClipRect(QRect(g.x, g.y, g.w, g.h));
     for (; i < ev.size(); ++i) {
@@ -1916,7 +1956,21 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
             if (x0 - lastRight < 1.0)
                 continue;
             p.setPen(col);
-            p.drawLine(QPointF(x0, y + 3), QPointF(x0, y + laneH - 3));
+            const QString mark = showFlags && e.bits == 0 ? QString::fromStdString(r.textOf(e).label) : QString();
+            const double fw = fm.horizontalAdvance(mark) + 6.0;
+            const double fx = x0 - fw / 2.0;
+            if (!mark.isEmpty() && fx >= lastFlagRight + 1.0) {
+                QColor fill = col;
+                fill.setAlpha(46);
+                p.setBrush(fill);
+                const QRectF flag(fx, y - flagH - 1, fw, flagH);
+                p.drawRoundedRect(flag, 2, 2);
+                p.drawText(flag, Qt::AlignCenter, mark);
+                p.drawLine(QPointF(x0, y - 1), QPointF(x0, y + laneH));
+                lastFlagRight = fx + fw;
+            } else {
+                p.drawLine(QPointF(x0, y + 3), QPointF(x0, y + laneH - 3));
+            }
             lastRight = x0;
             continue;
         }
@@ -1941,7 +1995,7 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
         const double x0 = g.x + (m_decodeMark0 - t0) * pxPerS, x1 = g.x + (m_decodeMark1 - t0) * pxPerS;
         QColor hl = base;
         hl.setAlpha(36);
-        p.fillRect(QRectF(x0, g.y, qMax(2.0, x1 - x0), g.h - laneH - 4), hl);
+        p.fillRect(QRectF(x0, g.y, qMax(2.0, x1 - x0), g.h - laneH - flagH - 6), hl);
     }
     p.restore();
 }

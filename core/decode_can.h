@@ -7,6 +7,9 @@
 
 namespace dec {
 
+// The sample points need not be the bus's own: the bit clock follows the
+// edges, and where an FD frame switches its bit rate is found from the frame
+// (decode_can.cpp). Spikes shorter than half a data bit are ignored.
 struct CanOptions {
     double bitrate = 500000.0;      // nominal (arbitration) bit/s
     int samplePoint = 875;          // nominal sample point, per mille of the bit (500 to 950)
@@ -26,7 +29,10 @@ enum Kind : uint8_t {
     // equal bits where dynamic stuffing applies), FramingError (a form error:
     // the CRC or ACK delimiter or an EOF bit read dominant, an FD fixed stuff
     // bit equal to the bit before it, the FD reserved bit after FDF read
-    // recessive), Nack (ACK slot recessive: no node acknowledged),
+    // recessive), Nack (ACK slot recessive: no node acknowledged; when the
+    // transmitter's error flag follows from the ACK delimiter on, the frame
+    // ends at the ACK slot and the flag is an ErrorFrame event, with no form
+    // error on the frame),
     // Partial (cut by the record end), NotChecked (the CRC was not received
     // in full, or the FD data phase is under-sampled).
     Frame = 0,

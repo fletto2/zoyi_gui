@@ -151,7 +151,11 @@ void decodeLin(const Line &line, double dt, const LinOptions &o, Result &out)
     if (!(dt > 0.0) || !(o.baud > 0.0) || line.samples <= 0)
         return;
     const double nb = 1.0 / (baud * dt); // samples per nominal bit
-    if (!checkRate(nb, 4.0, 2.0, out))
+    // 8 samples a bit wanted: an edge is known to a sample, so with fewer the
+    // start bit's edge, the rate measured from the sync byte and the slave's
+    // own clock (1.5 % off the master's is allowed) together can move a
+    // byte's last sample points into the next bit.
+    if (!checkRate(nb, 8.0, 2.0, out))
         return;
     const auto &edges = line.edges;
     const int64_t samples = line.samples;
@@ -237,10 +241,14 @@ void decodeLin(const Line &line, double dt, const LinOptions &o, Result &out)
             continue;
         }
 
-        // The break, judged at the measured rate (one sample of allowance).
+        // The break, judged at the measured rate. Allowance: one sample for
+        // the break's own two edges and, when the bit time was measured,
+        // what the one sample over the sync's 8 bits comes to over 13 (a
+        // break of exactly 13 bits must not be flagged for where the
+        // samples fell).
         brk.value = tenths(double(b.end - b.start), bit);
         brk.aux = tenths(double(f0 - b.end), bit);
-        if (!b.cutStart && double(b.end - b.start) < 13.0 * bit - 1.0)
+        if (!b.cutStart && double(b.end - b.start) < 13.0 * bit - (syncOk ? 1.0 + 13.0 / 8.0 : 1.0))
             brk.flags |= TimingError;
         if (double(f0 - b.end) < bit - 1.0)
             brk.flags |= TimingError;
@@ -364,19 +372,19 @@ void decodeLin(const Line &line, double dt, const LinOptions &o, Result &out)
                 calc = enhanced;
             else
                 calc = chk == enhanced ? enhanced : chk == classic ? classic : enhanced;
-            fr.check = chk;
-            fr.checkCalc = calc;
-            out.setPayload(fr, bytes, nd);
             if (recordCut && chk != calc) {
                 // Unknown length cut by the record: the last byte read is
-                // probably not the checksum.
+                // probably not the checksum, so all of them are payload.
                 fr.flags |= Partial | NotChecked;
                 out.setPayload(fr, bytes, size_t(n));
-                fr.check = fr.checkCalc = 0;
-            } else if (nd == 0) {
-                fr.flags |= FramingError | NotChecked; // a checksum and no data
-            } else if (chk != calc) {
-                fr.flags |= CheckError;
+            } else {
+                fr.check = chk;
+                fr.checkCalc = calc;
+                out.setPayload(fr, bytes, nd);
+                if (nd == 0)
+                    fr.flags |= FramingError | NotChecked; // a checksum and no data
+                else if (chk != calc)
+                    fr.flags |= CheckError;
             }
             if (!(fr.flags & Partial) && double(fr.end) - frameStart > budget(int(nd)) + 1.0)
                 fr.flags |= TimingError;

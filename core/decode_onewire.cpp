@@ -43,13 +43,18 @@ const char *romCommandName(unsigned command)
 namespace {
 
 // One sample of tolerance on every limit: an edge is known to a sample.
+// (Not on the 15 us decision: see OneWire::slot.)
+// 15 us / dt can land a hair off a whole number of samples: a length that
+// close to it is taken as on it.
+constexpr double Eps = 1e-6;
 bool atLeast(int64_t n, int64_t limit) { return n + 1 >= limit; }
 bool atMost(int64_t n, int64_t limit) { return n <= limit + 1; }
 
 struct OneWire {
     Result &out;
     int64_t resetMin = 0, resetHighMin = 0, answer = 0, presenceHighMax = 0, presenceLowMin = 0,
-            presenceLowMax = 0, slotMin = 0, slotLowMax = 0, oneMax = 0;
+            presenceLowMax = 0, slotMin = 0, slotLowMax = 0;
+    double oneMax = 0.0; // 15 us in samples, not rounded: the 1 / 0 decision
 
     enum class State { Hunt, Presence, Slots } state = State::Hunt;
     bool open = false; // a transaction is being built in `cur`
@@ -107,7 +112,7 @@ struct OneWire {
         cur.kind = onewire::Transaction;
         cur.start = first;
         cur.bits = 0;
-        cur.aux = uint32_t(std::min<int64_t>(end - first, onewire::ResetMask)) << 12;
+        cur.aux = uint32_t(std::min<int64_t>(end - first, onewire::ResetMask)) << onewire::ResetShift;
         cur.flags = fromStart ? uint16_t(Note) : uint16_t(0);
         bytes.clear();
         open = true;
@@ -151,8 +156,13 @@ struct OneWire {
             cur.flags |= TimingError;
         lastSlot = first;
         slotSeen = true;
-        if (atMost(length, oneMax))
+        // No tolerance on the decision. A low of n samples lasted between
+        // n - 1 and n + 1: within a sample of 15 us it may have been either.
+        const double low = double(length);
+        if (low <= oneMax + Eps)
             shift |= 1u << bits;
+        if (low > oneMax - 1.0 + Eps && low < oneMax + 1.0 - Eps)
+            cur.flags |= Ambiguous;
         lastEnd = std::max(end, first + slotMin);
         if (++bits < 8)
             return;
@@ -219,7 +229,7 @@ void decodeOneWire(const Line &dq, double dt, Result &out)
         return;
     OneWire w(out);
     auto n = [&](double seconds) { return int64_t(std::llround(seconds / dt)); };
-    w.oneMax = n(onewire::OneLowMax);
+    w.oneMax = one;
     w.resetMin = n(onewire::ResetLowMin);
     w.resetHighMin = n(onewire::ResetHighMin);
     w.answer = n(onewire::PresenceHighMax + onewire::PresenceLowMax); // an in-limit answer is over by then
@@ -269,8 +279,9 @@ void decodeOneWire(const Line &dq, double dt, Result &out)
         if (waiting) { // the answer may be past the record
             w.lastEnd = samples;
             w.close(samples, Partial, false);
-        } else {
-            w.close(samples, 0, w.state == OneWire::State::Presence);
+        } else { // no reset follows: more slots may come past the record
+            w.cur.aux |= onewire::LastBit;
+            w.close(samples, Note, w.state == OneWire::State::Presence);
         }
     }
     w.pushFragment(samples);
@@ -295,7 +306,7 @@ Text oneWireText(const Result &r, const Event &e)
     }
     if (e.count)
         data += "  " + hexBytes(r.payload(e), e.count);
-    std::snprintf(buf, sizeof buf, "  reset %s%.0fus pres %s", (e.flags & Note) ? ">=" : "",
+    std::snprintf(buf, sizeof buf, "  reset %s%.0fus pres %s", onewire::resetFromStart(e) ? ">=" : "",
                   double(onewire::resetSamples(e)) * r.dt * 1e6, onewire::presence(e) ? "yes" : "no");
     data += buf;
     if (onewire::romChecked(e)) {

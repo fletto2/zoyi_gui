@@ -758,3 +758,180 @@ TEST(ir_300_nec_frames_and_repeats)
     CHECK_EQ(wrong, 0);
     CHECK(r.notes.empty());
 }
+
+// A burst the record's end cuts is cut by the record, whatever came before
+// it: Partial, no error. Stray bursts before it keep their own fragment.
+TEST(ir_burst_cut_by_the_record_end_after_a_frame)
+{
+    Wave w;
+    w.space(20000);
+    w.frame({0x00, 0xFF, 0x16, 0xE9});
+    w.space(40000);
+    const int64_t cut = w.points();
+    w.burst(3000); // the next frame's leader, 3 ms of it
+    const Result r = decode(w);
+    CHECK_EQ(r.events.size(), 2);
+    if (r.events.size() == 2) {
+        CHECK_EQ(r.events[0].flags & Problems, 0);
+        CHECK(r.events[1].kind == ir::Fragment);
+        CHECK_EQ(r.events[1].flags, Partial);
+        CHECK_EQ(r.events[1].start, cut);
+        CHECK_EQ(r.events[1].end, w.points());
+    }
+
+    Wave s; // a stray burst between the frame and the cut one
+    s.space(20000);
+    s.frame({0x00, 0xFF, 0x16, 0xE9});
+    s.space(40000);
+    const int64_t stray = s.points();
+    s.burst(300);
+    s.space(1000);
+    const int64_t last = s.points();
+    s.burst(3000);
+    const Result rs = decode(s);
+    CHECK_EQ(rs.events.size(), 3);
+    if (rs.events.size() == 3) {
+        CHECK(rs.events[1].kind == ir::Fragment);
+        CHECK_EQ(rs.events[1].flags, FramingError); // between frames
+        CHECK_EQ(rs.events[1].start, stray);
+        CHECK_EQ(rs.events[1].end, stray + 300);
+        CHECK(rs.events[2].kind == ir::Fragment);
+        CHECK_EQ(rs.events[2].flags, Partial); // cut by the record
+        CHECK_EQ(rs.events[2].start, last);
+    }
+}
+
+// Every window is met within one sample, and no more: a bit's burst of 280 to
+// 1120 us, here a sample a microsecond.
+TEST(ir_windows_have_one_sample_of_tolerance)
+{
+    const struct {
+        uint32_t burst;
+        bool timing;
+    } cases[] = {{279, false}, {278, true}, {1121, false}, {1122, true}};
+    for (const auto &c : cases) {
+        Wave w;
+        w.space(20000);
+        w.leader();
+        for (unsigned i = 0; i < 32; ++i) {
+            const int one = (0xBA45FF00u >> i) & 1;
+            w.bit(one, one ? c.burst : 560);
+        }
+        w.burst();
+        w.space(20000);
+        const Event e = only(decode(w));
+        CHECK_EQ(necCommand(e), 0x45);
+        CHECK_EQ((e.flags & TimingError) != 0, c.timing);
+    }
+}
+
+// A distance over 2.8125 ms (2813 samples here, and one of tolerance) is no
+// bit: the frame ended at the burst before it, short, and the burst after it
+// is a stray one.
+TEST(ir_nec_distance_that_ends_the_frame)
+{
+    const struct {
+        uint32_t distance;
+        size_t events;
+        unsigned bits;
+    } cases[] = {{2814, 1, 10}, {2815, 2, 9}, {3200, 2, 9}};
+    for (const auto &c : cases) {
+        Wave w;
+        w.space(20000);
+        w.leader();
+        for (unsigned i = 0; i < 9; ++i)
+            w.bit(i & 1);
+        w.burst();
+        w.space(c.distance - 560);
+        const int64_t after = w.points();
+        w.burst();
+        w.space(20000);
+        const Result r = decode(w);
+        CHECK_EQ(r.events.size(), c.events);
+        if (r.events.size() != c.events)
+            continue;
+        CHECK(r.events[0].kind == ir::NecFrame);
+        CHECK_EQ(r.events[0].bits, c.bits);
+        CHECK_EQ(r.events[0].flags, FramingError | NotChecked);
+        if (c.events == 2) {
+            CHECK_EQ(r.events[0].end, after - (c.distance - 560));
+            CHECK(r.events[1].kind == ir::Fragment);
+            CHECK_EQ(r.events[1].start, after);
+        }
+    }
+}
+
+namespace {
+void us(Signal &s, bool level, double microseconds) { s.hold(level, microseconds * 1e-6); }
+// `stretch`: what a receiver module adds to every burst and takes from the space after it (us).
+void necFrame(Signal &s, uint32_t value, double stretch)
+{
+    us(s, false, 9000 + stretch);
+    us(s, true, 4500 - stretch);
+    for (unsigned i = 0; i < 32; ++i) {
+        us(s, false, 560 + stretch);
+        us(s, true, ((value >> i) & 1 ? 2250 : 1125) - 560 - stretch);
+    }
+    us(s, false, 560 + stretch);
+}
+void necRepeat(Signal &s, double stretch)
+{
+    us(s, false, 9000 + stretch);
+    us(s, true, 2250 - stretch);
+    us(s, false, 560 + stretch);
+}
+void rc5Frame(Signal &s, unsigned value, double stretch) // 14 bits, MSB first
+{
+    std::vector<int> halves; // 1: a burst
+    for (int i = 13; i >= 0; --i) {
+        const int one = (value >> i) & 1;
+        halves.push_back(one ? 0 : 1);
+        halves.push_back(one ? 1 : 0);
+    }
+    for (size_t i = 1; i < halves.size();) { // S1's first half is the idle line
+        size_t k = i;
+        while (k < halves.size() && halves[k] == halves[i])
+            ++k;
+        if (halves[i])
+            us(s, false, 889.0 * double(k - i) + stretch);
+        else if (k < halves.size())
+            us(s, true, 889.0 * double(k - i) - stretch);
+        i = k;
+    }
+}
+} // namespace
+
+// NEC frames, repeat frames and RC-5 frames at sample periods that divide no
+// time of theirs, at every phase of the sample clock, with the bursts as sent
+// and as a receiver module stretches or shortens them.
+TEST(ir_frames_at_fractional_sample_periods)
+{
+    for (const double period : {1.0, 7.3, 33.3, 111.0}) // us a sample
+        for (const double stretch : {-150.0, 0.0, 150.0}) {
+            int wrong = 0;
+            for (int phase = 0; phase < 16; ++phase) {
+                const uint8_t address = uint8_t(0x10 + phase), command = uint8_t(0xC7 - 9 * phase);
+                const uint32_t nec = address | uint32_t(uint8_t(~address)) << 8 | uint32_t(command) << 16 |
+                                     uint32_t(uint8_t(~command)) << 24;
+                const unsigned rc5 = 0x3000u | (0x5A5u * unsigned(phase + 1) & 0xFFFu);
+                Signal s;
+                us(s, true, 6000 + phase * period / 16.0);
+                necFrame(s, nec, stretch);
+                us(s, true, 40000);
+                necRepeat(s, stretch);
+                us(s, true, 30000);
+                rc5Frame(s, rc5, stretch);
+                us(s, true, 30000);
+                const double dt = period * 1e-6;
+                Result r;
+                decodeIr(digital(s, dt), dt, r);
+                bool ok = r.events.size() == 3;
+                if (ok)
+                    ok = r.events[0].kind == ir::NecFrame && r.events[0].value == nec && !r.events[0].flags &&
+                         r.events[1].kind == ir::NecRepeat && !r.events[1].flags &&
+                         r.events[2].kind == ir::Rc5Frame && r.events[2].value == rc5 && !r.events[2].flags;
+                wrong += !ok;
+            }
+            CHECK_EQ(wrong, 0);
+        }
+}

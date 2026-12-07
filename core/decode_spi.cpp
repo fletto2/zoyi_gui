@@ -1,6 +1,7 @@
 // SPI on two channels: the clock and one data line (MOSI or MISO); there is
 // no channel left for chip select, so a word boundary is a pause in the clock
-// longer than SpiOptions::gap. CPOL is the clock's idle level, CPHA picks the
+// longer than SpiOptions::gap (by default 1.5 periods of the clock itself, see
+// clockPeriod()). CPOL is the clock's idle level, CPHA picks the
 // edge the data is read on: CPHA 0 the first edge of each bit (rising when
 // CPOL is 0), CPHA 1 the second. So data is read on the rising edge in modes
 // 0 and 3 and on the falling edge in modes 1 and 2.
@@ -8,9 +9,36 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace dec {
+
+namespace {
+// The clock's period in samples: the median distance between its rising
+// edges (a pause between words is one distance in eight or more, so the
+// median is a running clock's). 0 when there are under three rising edges.
+int64_t clockPeriod(const Line &clk, int64_t samples)
+{
+    std::vector<int64_t> d;
+    int64_t last = -1;
+    for (const Edge &c : clk.edges) {
+        if (c.at >= samples)
+            break;
+        if (!c.high)
+            continue;
+        if (last >= 0)
+            d.push_back(c.at - last);
+        last = c.at;
+    }
+    if (d.size() < 2)
+        return 0;
+    const auto mid = d.begin() + std::ptrdiff_t(d.size() / 2);
+    std::nth_element(d.begin(), mid, d.end());
+    return *mid;
+}
+} // namespace
 
 void decodeSpi(const Line &clk, const Line &data, double dt, const SpiOptions &o, Result &out)
 {
@@ -24,7 +52,26 @@ void decodeSpi(const Line &clk, const Line &data, double dt, const SpiOptions &o
     const bool cpol = mode >> 1, cpha = mode & 1;
     const bool readOnRise = cpol == cpha;
     const int bits = std::clamp(o.bits, 4, 32);
-    const int64_t gap = std::max<int64_t>(1, int64_t(std::llround(o.gap / dt)));
+    // The pause that ends a word. Auto: 1.5 clock periods (inside a word two
+    // edges are under one period apart, whatever the duty cycle); with too
+    // few clocks to measure, no pause ends a word.
+    const int64_t period = clockPeriod(clk, samples);
+    int64_t gap = INT64_MAX;
+    if (o.gap > 0.0) {
+        gap = std::max<int64_t>(1, int64_t(std::llround(std::min(o.gap / dt, 1e15))));
+        if (period > 0 && gap < period) {
+            // Under one period a clock half can pass for a pause: at half a
+            // period or less every bit becomes a word of its own.
+            char t[176];
+            std::snprintf(t, sizeof t,
+                          "the word gap (%.3g us) is shorter than the clock period (%.3g us): words may "
+                          "be split at every bit; raise it or use Auto",
+                          o.gap * 1e6, double(period) * dt * 1e6);
+            out.notes.push_back(t);
+        }
+    } else if (period > 0) {
+        gap = period + period / 2;
+    }
 
     if (!clk.edges.empty() && clk.initial != cpol) {
         char t[112];
@@ -60,6 +107,9 @@ void decodeSpi(const Line &clk, const Line &data, double dt, const SpiOptions &o
         if (lastEdge >= 0 && c.at - lastEdge > gap) { // a pause: frame sync
             if (got > 0)
                 emit(lastEdge + 1, Partial);
+            // In modes 0 and 2 the trailing edge after a whole word's last
+            // bit opened a word that never came: the next one starts here.
+            wordStart = -1;
             finished = -1;
         }
         if (finished >= 0) { // the edge right after a word's last read ends it

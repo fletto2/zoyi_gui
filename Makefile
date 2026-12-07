@@ -93,6 +93,18 @@ $(BUILD)/decode_test.exe: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h)
 test: $(BUILD)/decode_test.exe
 	$(BUILD)/decode_test.exe
 
+# The same tests with undefined behaviour trapped. MinGW g++ ships neither
+# the AddressSanitizer nor the UBSan runtime, so there is no report: the test
+# program stops at the fault (run it under gdb to see where). The Linux and
+# macOS Makefiles run the full AddressSanitizer + UBSan build.
+$(BUILD)/decode_test_asan.exe: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O1 -g -fsanitize=undefined -fsanitize-trap=undefined \
+	  -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test-asan: $(BUILD)/decode_test_asan.exe
+	$(BUILD)/decode_test_asan.exe
+
 clean:
 	rm -rf $(BUILD)
 
@@ -105,4 +117,4 @@ clean:
 # header it only includes can change its layout. Flag changes need make -B.
 -include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
 
-.PHONY: all clean test
+.PHONY: all clean test test-asan
