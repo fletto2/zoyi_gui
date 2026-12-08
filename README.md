@@ -108,12 +108,13 @@ You can also pass the port or wireless target on the command line to connect str
     zoyi_gui -v /dev/ttyACM0                  (-v also prints the SCPI traffic)
     zoyi_gui ws://openosc.local:5026/scpi     (Wi-Fi WebSocket, low-latency STA)
     zoyi_gui tcp://192.168.4.1:5025           (Wi-Fi raw TCP or BLE bridge)
+    zoyi_gui ble://OpenOSC-1A2B3C             (Bluetooth LE direct, by name or address)
 
 ### Wireless Module (Wi-Fi and Bluetooth LE)
 
 The app supports OpenOSC's optional [ESP32-C3 Wireless Module](https://github.com/bve/OpenOSC/blob/main/src/esp32c3/README.md).
-Turn on **Settings → Wireless Module → Power** and **Wi-Fi SCPI** on the meter, then pick
-**Wireless...** from the port dropdown (or **... → Connect wireless...**):
+Turn on **Settings → Wireless Module → Power** and **Wi-Fi SCPI** or **Bluetooth LE** on the meter,
+then pick **Wireless...** from the port dropdown (or **... → Connect wireless...**):
 
 - **WebSocket (port 5026, default):** connects to `ws://<host>:5026/scpi` (for example
   `openosc.local` or `192.168.4.1` in AP mode). Recommended for Wi-Fi, as it enables the
@@ -121,6 +122,12 @@ Turn on **Settings → Wireless Module → Power** and **Wi-Fi SCPI** on the met
 - **Raw TCP (port 5025):** connects to `tcp://<host>:5025`. Works with both Wi-Fi SCPI
   and OpenOSC's Bluetooth LE bridge (`python src/esp32c3/ble_scpi.py OpenOSC-xxxxxx`,
   then connect to `127.0.0.1:5025`).
+- **Bluetooth LE (direct, Nordic UART):** scans for nearby OpenOSC modules and connects
+  directly over BLE without a Python bridge (Windows 10+, macOS 12+, Linux with BlueZ;
+  not available on the Windows 7 build). The first time, pair with the 6-digit **BLE PIN**
+  shown on the meter: macOS and Linux ask for it when connecting; on Windows pair the meter
+  first in **Settings → Bluetooth & devices** (the dialog's **Bluetooth Settings...** button
+  opens it).
 
 Recent wireless targets are saved in the port dropdown for one-click reconnect. On a
 wireless link, switching between Scope, DMM and Generator keeps the session open without
@@ -206,9 +213,9 @@ The result is the folder `build/win7/zoyi_gui-win7/`.
     brew install qt
     make -f Makefile.mac zip
 
-**Linux** (Debian/Ubuntu package names):
+**Linux** (Debian/Ubuntu package names; `qt6-connectivity-dev` is optional for direct BLE):
 
-    sudo apt install qt6-base-dev libqt6serialport6-dev
+    sudo apt install qt6-base-dev libqt6serialport6-dev qt6-connectivity-dev
     make -f Makefile.linux
 
 The same command builds natively on x86-64 and ARM64, including 64-bit

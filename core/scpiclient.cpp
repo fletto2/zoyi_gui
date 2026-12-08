@@ -4,6 +4,7 @@
 #include <QRandomGenerator>
 #include <QSerialPortInfo>
 #include <QUrl>
+#include <QUrlQuery>
 
 namespace {
 
@@ -11,6 +12,10 @@ constexpr quint16 kDefaultTcpPort = 5025;
 constexpr quint16 kDefaultWsPort = 5026;
 constexpr int kWsMaxClientFrame = 1024; // ESP32-C3 ScpiWebSocket input buffer
 constexpr int kConnectTimeoutMs = 5000;
+#ifdef ZOYI_HAS_BLUETOOTH
+constexpr int kBleConnectTimeoutMs = 25000; // scan + connect + OS BLE PIN pairing + GATT discovery
+constexpr int kBleDefaultChunk = 20;
+#endif
 
 bool isSlowQueryCmd(const QString &cmd)
 {
@@ -21,10 +26,53 @@ bool isSlowQueryCmd(const QString &cmd)
 
 } // namespace
 
+bool ScpiClient::isBleTarget(const QString &target)
+{
+    return target.startsWith(QLatin1String("ble://"), Qt::CaseInsensitive);
+}
+
+bool ScpiClient::hasBluetoothSupport()
+{
+#ifdef ZOYI_HAS_BLUETOOTH
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool ScpiClient::isNetworkTarget(const QString &target)
 {
     return target.startsWith(QLatin1String("tcp://"), Qt::CaseInsensitive)
-           || target.startsWith(QLatin1String("ws://"), Qt::CaseInsensitive);
+           || target.startsWith(QLatin1String("ws://"), Qt::CaseInsensitive)
+           || isBleTarget(target);
+}
+
+QString ScpiClient::makeBleTarget(const QString &id, const QString &name)
+{
+    const QString cleanId = id.trimmed();
+    if (cleanId.isEmpty())
+        return QString();
+    const QString cleanName = name.trimmed();
+    if (cleanName.isEmpty() || cleanName.compare(cleanId, Qt::CaseInsensitive) == 0)
+        return QStringLiteral("ble://%1").arg(cleanId);
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("name"), cleanName);
+    return QStringLiteral("ble://%1?%2").arg(cleanId, q.toString(QUrl::FullyEncoded));
+}
+
+bool ScpiClient::parseBleTarget(const QString &target, QString &id, QString &name)
+{
+    if (!isBleTarget(target))
+        return false;
+    const QString rest = target.mid(6); // after "ble://"
+    const int qpos = rest.indexOf(QLatin1Char('?'));
+    id = (qpos >= 0 ? rest.left(qpos) : rest).trimmed();
+    name.clear();
+    if (qpos >= 0) {
+        const QUrlQuery q(rest.mid(qpos + 1));
+        name = q.queryItemValue(QStringLiteral("name"), QUrl::FullyDecoded).trimmed();
+    }
+    return !id.isEmpty();
 }
 
 QString ScpiClient::normalizeTarget(const QString &raw)
@@ -32,6 +80,12 @@ QString ScpiClient::normalizeTarget(const QString &raw)
     const QString s = raw.trimmed();
     if (s.isEmpty())
         return s;
+    if (isBleTarget(s)) {
+        QString id, name;
+        if (parseBleTarget(s, id, name))
+            return makeBleTarget(id, name);
+        return s;
+    }
     if (isNetworkTarget(s)) {
         const QUrl u(s);
         const QString scheme = u.scheme().toLower();
@@ -77,6 +131,9 @@ QString ScpiClient::normalizeTarget(const QString &raw)
 
 QString ScpiClient::formatTargetLabel(const QString &target)
 {
+    QString bleId, bleName;
+    if (parseBleTarget(target, bleId, bleName))
+        return QStringLiteral("Wireless (BLE) - %1").arg(bleName.isEmpty() ? bleId : bleName);
     Transport transport = Transport::Serial;
     QString host;
     quint16 port = 0;
@@ -95,7 +152,7 @@ QString ScpiClient::formatTargetLabel(const QString &target)
 bool ScpiClient::parseNetworkTarget(const QString &target, Transport &transport,
                                     QString &host, quint16 &port, QString &path)
 {
-    if (!isNetworkTarget(target))
+    if (!isNetworkTarget(target) || isBleTarget(target))
         return false;
     const QUrl u(target);
     const QString scheme = u.scheme().toLower();
@@ -199,6 +256,13 @@ bool ScpiClient::isTransportOpen() const
 {
     if (m_transport == Transport::Serial)
         return m_port.isOpen();
+    if (m_transport == Transport::Ble) {
+#ifdef ZOYI_HAS_BLUETOOTH
+        return m_bleReady && m_ble && m_ble->isOpen();
+#else
+        return false;
+#endif
+    }
     if (m_transport == Transport::WebSocket)
         return m_sock.state() == QAbstractSocket::ConnectedState && m_wsReady;
     return m_sock.state() == QAbstractSocket::ConnectedState;
@@ -225,10 +289,12 @@ int ScpiClient::silentLimitMs() const
         return kSilentMs;
     // WebSocket sends keepalive PING frames every 5 s of silence; ESP32-C3 answers PONG
     // independently of any held STM32 WAV:FRAM?/WAV:VIEW?/WAV:ENV?, so 15 s of silence always
-    // means the Wi-Fi link is gone. Raw TCP has no PING, so keep the 260 s limit while a slow
-    // waveform query may legitimately be waiting for a trigger.
+    // means the Wi-Fi link is gone. Raw TCP and BLE have no PING, so keep the 260 s limit while
+    // a slow waveform query may legitimately be waiting for a trigger.
     if (m_transport == Transport::WebSocket)
         return kWirelessSilentMs;
+    if (m_transport == Transport::Ble)
+        return (hasSlowQueryInFlight() || (m_resync && m_resyncSlow)) ? kSilentMs : kBleSilentMs;
     return (hasSlowQueryInFlight() || (m_resync && m_resyncSlow)) ? kSilentMs : kWirelessSilentMs;
 }
 
@@ -241,12 +307,30 @@ int ScpiClient::taskTimeoutMs(const Task &t) const
 
 QString ScpiClient::transportError() const
 {
-    return m_transport == Transport::Serial ? m_port.errorString() : m_sock.errorString();
+    if (m_transport == Transport::Serial)
+        return m_port.errorString();
+    if (m_transport == Transport::Ble) {
+#ifdef ZOYI_HAS_BLUETOOTH
+        return m_bleLastErr.isEmpty() ? QStringLiteral("BLE disconnected") : m_bleLastErr;
+#else
+        return QStringLiteral("Bluetooth LE not supported");
+#endif
+    }
+    return m_sock.errorString();
 }
 
 qint64 ScpiClient::transportBytesToWrite() const
 {
-    return m_transport == Transport::Serial ? m_port.bytesToWrite() : m_sock.bytesToWrite();
+    if (m_transport == Transport::Serial)
+        return m_port.bytesToWrite();
+    if (m_transport == Transport::Ble) {
+#ifdef ZOYI_HAS_BLUETOOTH
+        return m_bleTxBuf.size() + (m_bleWriteBusy ? 1 : 0);
+#else
+        return 0;
+#endif
+    }
+    return m_sock.bytesToWrite();
 }
 
 void ScpiClient::closeTransport()
@@ -267,6 +351,18 @@ void ScpiClient::closeTransport()
     m_wsReady = false;
     m_wsRx.clear();
     m_wsAccept.clear();
+#ifdef ZOYI_HAS_BLUETOOTH
+    m_bleReady = false;
+    m_bleWriteBusy = false;
+    m_bleTxBuf.clear();
+    m_bleChunkSize = kBleDefaultChunk;
+    if (m_ble) {
+        m_ble->disconnect(this);
+        m_ble->disconnectLink();
+        m_ble->deleteLater();
+        m_ble = nullptr;
+    }
+#endif
 }
 
 QByteArray ScpiClient::makeWsFrame(quint8 opcode, const QByteArray &payload)
@@ -303,6 +399,21 @@ qint64 ScpiClient::writeWire(const QByteArray &bytes)
 {
     if (m_transport == Transport::Serial)
         return m_port.write(bytes);
+    if (m_transport == Transport::Ble) {
+#ifdef ZOYI_HAS_BLUETOOTH
+        if (!m_bleReady || !m_ble || !m_ble->isOpen()) {
+            m_bleLastErr = QStringLiteral("BLE link not ready");
+            return -1;
+        }
+        if (bytes.isEmpty())
+            return 0;
+        m_bleTxBuf += bytes;
+        drainBleTx();
+        return bytes.size();
+#else
+        return -1;
+#endif
+    }
     if (m_transport == Transport::Tcp)
         return m_sock.write(bytes);
     // WebSocket: keep each client frame <= 1024 bytes (ESP32-C3 input buffer).
@@ -345,6 +456,37 @@ void ScpiClient::openPort(const QString &name)
     m_wireQueued = 0;
     m_wireDone = 0;
 
+    QString bleId;
+    QString bleName;
+    if (parseBleTarget(target, bleId, bleName)) {
+#ifdef ZOYI_HAS_BLUETOOTH
+        m_transport = Transport::Ble;
+        m_bleLastErr.clear();
+        m_bleReady = false;
+        m_bleWriteBusy = false;
+        m_bleTxBuf.clear();
+        m_bleChunkSize = kBleDefaultChunk;
+        m_timeoutMs = 5000;
+        m_depth = 1; // BLE GATT writes are serialized; keep 1 request in flight
+        m_netConnecting = true;
+        m_connectTimer.start(kBleConnectTimeoutMs);
+        m_ble = new BleUartLink(this);
+        connect(m_ble, &BleUartLink::status, this, [this](const QString &msg) {
+            emit traffic(QStringLiteral(". ") + msg);
+        });
+        connect(m_ble, &BleUartLink::connected, this, &ScpiClient::onBleConnected);
+        connect(m_ble, &BleUartLink::disconnected, this, &ScpiClient::onBleDisconnected);
+        connect(m_ble, &BleUartLink::dataReceived, this, &ScpiClient::onBleDataReceived);
+        connect(m_ble, &BleUartLink::chunkWritten, this, &ScpiClient::onBleChunkWritten);
+        connect(m_ble, &BleUartLink::errorOccurred, this, &ScpiClient::onBleError);
+        m_ble->connectTo(bleId, bleName);
+#else
+        emit traffic(QStringLiteral("! Bluetooth LE is not supported in this build"));
+        emit failed(tr("Bluetooth LE is not supported in this build"));
+#endif
+        return;
+    }
+
     Transport transport = Transport::Serial;
     QString host;
     quint16 port = 0;
@@ -386,7 +528,7 @@ void ScpiClient::openPort(const QString &name)
 
 void ScpiClient::onSockConnected()
 {
-    if (m_transport == Transport::Serial || !m_netConnecting)
+    if ((m_transport != Transport::Tcp && m_transport != Transport::WebSocket) || !m_netConnecting)
         return;
     m_sock.setSocketOption(QAbstractSocket::LowDelayOption, 1);
     m_sock.setSocketOption(QAbstractSocket::KeepAliveOption, 1);
@@ -565,7 +707,7 @@ bool ScpiClient::drainWsFrames()
 
 void ScpiClient::onSockReadyRead()
 {
-    if (m_transport == Transport::Serial)
+    if (m_transport != Transport::Tcp && m_transport != Transport::WebSocket)
         return;
     const QByteArray in = m_sock.readAll();
     if (!in.isEmpty()) {
@@ -591,7 +733,7 @@ void ScpiClient::onSockReadyRead()
 
 void ScpiClient::onSockDisconnected()
 {
-    if (m_losing || m_transport == Transport::Serial)
+    if (m_losing || (m_transport != Transport::Tcp && m_transport != Transport::WebSocket))
         return;
     if (m_netConnecting) {
         m_losing = true;
@@ -607,7 +749,7 @@ void ScpiClient::onSockDisconnected()
 void ScpiClient::onSockError(QAbstractSocket::SocketError error)
 {
     Q_UNUSED(error);
-    if (m_losing || m_transport == Transport::Serial)
+    if (m_losing || (m_transport != Transport::Tcp && m_transport != Transport::WebSocket))
         return;
     const QString err = m_sock.errorString();
     if (m_netConnecting) {
@@ -632,6 +774,94 @@ void ScpiClient::onConnectTimeout()
     emit traffic(QStringLiteral("! connect %1 timed out").arg(m_target));
     emit failed(tr("connect %1: timed out").arg(m_target));
 }
+
+#ifdef ZOYI_HAS_BLUETOOTH
+void ScpiClient::failBleConnect(const QString &msg)
+{
+    m_losing = true;
+    closeTransport();
+    m_losing = false;
+    emit traffic(QStringLiteral("! %1: %2").arg(m_target, msg));
+    emit failed(msg);
+}
+
+void ScpiClient::onBleConnected(int chunkSize)
+{
+    if (m_transport != Transport::Ble || !m_netConnecting)
+        return;
+    m_bleReady = true;
+    m_netConnecting = false;
+    m_connectTimer.stop();
+    m_lastRx.start();
+    m_wireQueued = 0;
+    m_wireDone = 0;
+    m_bleChunkSize = qMax(kBleDefaultChunk, chunkSize);
+    if (m_ble && !m_ble->resolvedId().isEmpty()) {
+        QString curId, curName;
+        parseBleTarget(m_target, curId, curName);
+        const QString name = !m_ble->resolvedName().isEmpty() ? m_ble->resolvedName()
+                             : !curName.isEmpty() ? curName
+                             : (curId.compare(m_ble->resolvedId(), Qt::CaseInsensitive) != 0 ? curId : QString());
+        m_target = makeBleTarget(m_ble->resolvedId(), name);
+    }
+    emit traffic(QStringLiteral(". link up %1 (BLE, %2 B/chunk)").arg(m_target).arg(m_bleChunkSize));
+    emit opened(m_target);
+    pump();
+}
+
+void ScpiClient::drainBleTx()
+{
+    if (m_bleWriteBusy || m_bleTxBuf.isEmpty() || !m_bleReady || !m_ble || !m_ble->isOpen())
+        return;
+    const QByteArray chunk = m_bleTxBuf.left(m_bleChunkSize);
+    m_bleTxBuf.remove(0, chunk.size());
+    m_bleWriteBusy = true;
+    m_ble->writeChunk(chunk);
+}
+
+void ScpiClient::onBleChunkWritten(int bytes)
+{
+    if (m_transport != Transport::Ble)
+        return;
+    m_bleWriteBusy = false;
+    onBytesWritten(bytes);
+    drainBleTx();
+}
+
+void ScpiClient::onBleDataReceived(const QByteArray &data)
+{
+    if (m_transport != Transport::Ble || !m_bleReady || data.isEmpty())
+        return;
+    m_lastRx.start();
+    alive();
+    m_rx += data;
+    processRx(true);
+}
+
+void ScpiClient::onBleDisconnected()
+{
+    if (m_losing || m_transport != Transport::Ble)
+        return;
+    if (m_netConnecting) {
+        failBleConnect(tr("BLE disconnected during setup (check pairing/PIN or another wireless client)"));
+        return;
+    }
+    linkLost(tr("BLE connection closed by meter"));
+}
+
+void ScpiClient::onBleError(const QString &msg)
+{
+    if (m_losing || m_transport != Transport::Ble)
+        return;
+    m_bleLastErr = msg;
+    if (m_netConnecting) {
+        failBleConnect(msg);
+        return;
+    }
+    if (isTransportOpen())
+        linkLost(msg);
+}
+#endif
 
 void ScpiClient::afterDtr()
 {
@@ -723,6 +953,13 @@ void ScpiClient::alive()
 
 bool ScpiClient::portListed() const
 {
+    if (m_transport == Transport::Ble) {
+#ifdef ZOYI_HAS_BLUETOOTH
+        return m_bleReady && m_ble && m_ble->isOpen();
+#else
+        return false;
+#endif
+    }
     if (m_transport != Transport::Serial)
         return m_sock.state() == QAbstractSocket::ConnectedState;
     for (const auto &p : QSerialPortInfo::availablePorts())

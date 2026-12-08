@@ -1,6 +1,6 @@
 # ZOYI ZT703S/ZT706S PC GUI - Linux build against the distribution's Qt 6.
 #
-#   Debian/Ubuntu: apt install qt6-base-dev libqt6serialport6-dev
+#   Debian/Ubuntu: apt install qt6-base-dev libqt6serialport6-dev qt6-connectivity-dev
 #   make -f Makefile.linux
 #   make -f Makefile.linux appimage LINUXDEPLOY=<linuxdeploy-$(uname -m).AppImage>
 #                                   (needs linuxdeploy-plugin-qt next to it or on PATH)
@@ -14,15 +14,19 @@
 
 QT_DIR   ?=
 ifeq ($(QT_DIR),)
-PKGS     ?= Qt6Widgets Qt6SerialPort Qt6Network
+# Bluetooth only with the default Qt 6 packages: a PKGS override picks its own Qt.
+HAS_BT   := $(if $(filter undefined,$(origin PKGS)),$(shell pkg-config --exists Qt6Bluetooth && echo 1))
+PKGS     ?= Qt6Widgets Qt6SerialPort Qt6Network $(if $(HAS_BT),Qt6Bluetooth)
 MOC      ?= $(shell pkg-config --variable=libexecdir Qt6Core)/moc
-QT_CFLAGS := $(shell pkg-config --cflags $(PKGS))
+QT_CFLAGS := $(shell pkg-config --cflags $(PKGS)) $(if $(HAS_BT),-DZOYI_HAS_BLUETOOTH -DZOYI_HAS_QT_BLUETOOTH)
 QT_LIBS  := $(shell pkg-config --libs $(PKGS))
 else
+HAS_BT   := $(if $(wildcard $(QT_DIR)/include/QtBluetooth),1,)
 MOC      ?= $(QT_DIR)/libexec/moc
-QT_CFLAGS := -isystem $(QT_DIR)/include $(foreach m,QtCore QtGui QtWidgets QtSerialPort QtNetwork,-isystem $(QT_DIR)/include/$(m))
-QT_LIBS  := -L$(QT_DIR)/lib -Wl,-rpath,$(QT_DIR)/lib -lQt6SerialPort -lQt6Network -lQt6Widgets -lQt6Gui -lQt6Core
+QT_CFLAGS := -isystem $(QT_DIR)/include $(foreach m,QtCore QtGui QtWidgets QtSerialPort QtNetwork $(if $(HAS_BT),QtBluetooth),-isystem $(QT_DIR)/include/$(m)) $(if $(HAS_BT),-DQT_BLUETOOTH_LIB -DZOYI_HAS_BLUETOOTH -DZOYI_HAS_QT_BLUETOOTH)
+QT_LIBS  := -L$(QT_DIR)/lib -Wl,-rpath,$(QT_DIR)/lib $(if $(HAS_BT),-lQt6Bluetooth) -lQt6SerialPort -lQt6Network -lQt6Widgets -lQt6Gui -lQt6Core
 endif
+MOC_DEFS := $(if $(HAS_BT),-DZOYI_HAS_BLUETOOTH)
 
 BUILD    ?= build/linux
 TARGET   := $(BUILD)/zoyi_gui
@@ -35,7 +39,7 @@ LIBS     := $(QT_LIBS)
 SRCS := main.cpp $(wildcard core/*.cpp) $(wildcard ui/*.cpp)
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 
-MOC_HEADERS := core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
+MOC_HEADERS := $(if $(HAS_BT),core/bletransport.h) core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
                ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h
 MOC_OBJS    := $(patsubst %.h,$(BUILD)/moc_%.o,$(MOC_HEADERS))
 
@@ -51,7 +55,7 @@ $(BUILD)/%.o: %.cpp
 
 $(BUILD)/moc_%.cpp: %.h
 	@mkdir -p $(dir $@)
-	$(MOC) -I. $< -o $@
+	$(MOC) $(MOC_DEFS) -I. $< -o $@
 
 $(BUILD)/moc_%.o: $(BUILD)/moc_%.cpp
 	@mkdir -p $(dir $@)

@@ -35,11 +35,13 @@ APP    := $(BUILD)/ZoyiGUI.app
 # the Command Line Tools folder, which can hold a stale copy.
 # The sources include <QWidget>, not <QtWidgets/QWidget>, so each framework's
 # Headers folder goes on the include path. -isystem keeps warnings out of Qt.
-QT_INCS   := $(foreach m,QtCore QtGui QtWidgets QtSerialPort QtNetwork,-isystem $(QT_FW)/$(m).framework/Headers)
+HAS_BT    := $(if $(wildcard $(QT_FW)/QtBluetooth.framework),1,)
+QT_MODS   := QtCore QtGui QtWidgets QtSerialPort QtNetwork $(if $(HAS_BT),QtBluetooth)
+QT_INCS   := $(foreach m,$(QT_MODS),-isystem $(QT_FW)/$(m).framework/Headers)
+MOC_DEFS  := $(if $(HAS_BT),-DZOYI_HAS_BLUETOOTH)
 SDK       := $(shell xcrun --show-sdk-path)
 # The oldest macOS every bundled Qt framework runs on (the highest of their
 # LC_BUILD_VERSION minos), so the app states it instead of failing to load.
-QT_MODS   := QtCore QtGui QtWidgets QtSerialPort QtNetwork
 MACOS_MIN := $(or $(shell for f in $(QT_MODS); do otool -l $(QT_FW)/$$f.framework/$$f | awk '/minos/ {print $$2; exit}'; done | sort -t. -k1,1n -k2,2n | tail -1),12.0)
 # ARCHS="arm64 x86_64" builds one binary for Apple Silicon and Intel Macs (official Qt is universal).
 ARCHS     ?=
@@ -49,16 +51,18 @@ CXXFLAGS  := -std=c++17 -O2 -g -Wall -Wextra -mmacosx-version-min=$(MACOS_MIN) $
              -nostdinc++ -isystem $(SDK)/usr/include/c++/v1 \
              -DQT_NO_DEBUG -DQT_CORE_LIB -DQT_GUI_LIB -DQT_WIDGETS_LIB \
              -DQT_SERIALPORT_LIB -DQT_NETWORK_LIB \
+             $(if $(HAS_BT),-DQT_BLUETOOTH_LIB -DZOYI_HAS_BLUETOOTH -DZOYI_HAS_QT_BLUETOOTH) \
              -F$(QT_FW) $(QT_INCS) -I.
 LDFLAGS   := -mmacosx-version-min=$(MACOS_MIN) $(ARCHFLAGS) -F$(QT_FW) \
              -framework QtWidgets -framework QtGui -framework QtCore \
              -framework QtSerialPort -framework QtNetwork \
+             $(if $(HAS_BT),-framework QtBluetooth) \
              -Wl,-rpath,$(QT_FW)
 
 SRCS := main.cpp $(wildcard core/*.cpp) $(wildcard ui/*.cpp)
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 
-MOC_HEADERS := core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
+MOC_HEADERS := $(if $(HAS_BT),core/bletransport.h) core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
                ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h
 MOC_OBJS    := $(patsubst %.h,$(BUILD)/moc_%.o,$(MOC_HEADERS))
 
@@ -76,7 +80,7 @@ $(BUILD)/%.o: %.cpp
 
 $(BUILD)/moc_%.cpp: %.h
 	@mkdir -p $(dir $@)
-	$(MOC) -F$(QT_FW) $(subst -isystem,-I,$(QT_INCS)) -I. $< -o $@
+	$(MOC) $(MOC_DEFS) -F$(QT_FW) $(subst -isystem,-I,$(QT_INCS)) -I. $< -o $@
 
 $(BUILD)/moc_%.o: $(BUILD)/moc_%.cpp
 	@mkdir -p $(dir $@)

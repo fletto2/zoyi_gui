@@ -7,13 +7,18 @@
 #include <QTcpSocket>
 #include <QTimer>
 #include <deque>
+#ifdef ZOYI_HAS_BLUETOOTH
+#include "bletransport.h"
+#endif
 
 // UI-free SCPI client for the ZT703S/ZT706S over USB CDC serial or the
-// OpenOSC ESP32-C3 Wireless Module (raw TCP port 5025, WebSocket port 5026).
+// OpenOSC ESP32-C3 Wireless Module (raw TCP port 5025, WebSocket port 5026,
+// and native Bluetooth LE via Nordic UART Service).
 //
 // Lives in a worker thread (moveToThread): slots run there, signals are
 // queued to listeners. Serial framing: 115200 8N1, DTR asserted, LF line endings, input flushed
-// 200 ms after open. Network targets use "tcp://host[:5025]" or "ws://host[:5026][/scpi]".
+// 200 ms after open. Wireless targets use "tcp://host[:5025]", "ws://host[:5026][/scpi]",
+// or "ble://<address-or-uuid-or-name>[?name=<label>]".
 //
 // Task flow: command()/query()/submit() enqueue; the head task is written,
 // a per-task timeout arms, and the first complete reply finishes a query.
@@ -44,14 +49,18 @@
 class ScpiClient : public QObject {
     Q_OBJECT
 public:
-    enum class Transport { Serial, Tcp, WebSocket };
+    enum class Transport { Serial, Tcp, WebSocket, Ble };
 
     explicit ScpiClient(QObject *parent = nullptr);
     ~ScpiClient() override;
 
     static bool isNetworkTarget(const QString &target);
+    static bool isBleTarget(const QString &target);
+    static bool hasBluetoothSupport();
     static QString normalizeTarget(const QString &raw);
     static QString formatTargetLabel(const QString &target);
+    static QString makeBleTarget(const QString &id, const QString &name = QString());
+    static bool parseBleTarget(const QString &target, QString &id, QString &name);
     bool isWireless() const { return m_transport != Transport::Serial; }
 
 signals:
@@ -104,6 +113,13 @@ private slots:
     void afterDtr(); // post-open settle: flush stale input, announce the link
     void checkAlive(); // 2 s: an open link silent for 20 s is closed
     void onError(QSerialPort::SerialPortError error);
+#ifdef ZOYI_HAS_BLUETOOTH
+    void onBleConnected(int chunkSize);
+    void onBleDisconnected();
+    void onBleDataReceived(const QByteArray &data);
+    void onBleChunkWritten(int bytes);
+    void onBleError(const QString &msg);
+#endif
 
 private:
     struct Task {
@@ -160,6 +176,10 @@ private:
     static QByteArray makeWsFrame(quint8 opcode, const QByteArray &payload);
     static bool parseNetworkTarget(const QString &target, Transport &transport,
                                    QString &host, quint16 &port, QString &path);
+#ifdef ZOYI_HAS_BLUETOOTH
+    void drainBleTx();
+    void failBleConnect(const QString &msg);
+#endif
 
     Transport m_transport = Transport::Serial;
     QString m_target;
@@ -172,6 +192,14 @@ private:
     bool m_netConnecting = false;
     bool m_resyncSlow = false; // resync started from a slow query (WAV:FRAM?/WAV:VIEW?/WAV:ENV?)
     QElapsedTimer m_wsPingClock; // rate-limit WebSocket keepalive PING frames
+#ifdef ZOYI_HAS_BLUETOOTH
+    QString m_bleLastErr;
+    BleUartLink *m_ble = nullptr;
+    QByteArray m_bleTxBuf;
+    int m_bleChunkSize = 20;
+    bool m_bleReady = false;
+    bool m_bleWriteBusy = false;
+#endif
 
     QSerialPort m_port;
     QTcpSocket m_sock;
@@ -193,6 +221,7 @@ private:
     int m_writeFails = 0;           // write failures since bytes last moved
     static constexpr int kSilentMs = 260000; // past FRAM?/ENV?'s longest wait (251 s on 0.23.10+fork, 201 s before)
     static constexpr int kWirelessSilentMs = 15000; // silent Wi-Fi drop detection
+    static constexpr int kBleSilentMs = 20000;      // silent BLE drop detection
     static constexpr int kWsPingMs = 5000;          // WebSocket keepalive PING interval when idle
     bool m_losing = false; // linkLost running (close can raise errors)
     bool m_closing = false; // leaveThenClose: only its OFF goes out

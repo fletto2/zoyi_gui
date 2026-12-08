@@ -13,5 +13,6 @@
   <key>LSMinimumSystemVersion</key><string>@MACOS_MIN@</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>ZOYI GUI uses Bluetooth Low Energy to connect to an OpenOSC wireless oscilloscope module.</string>
 </dict>
 </plist>

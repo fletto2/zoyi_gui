@@ -107,7 +107,7 @@ jobs:
           host: mac
           target: desktop
           arch: clang_64
-          modules: qtserialport
+          modules: qtserialport qtconnectivity
           cache: true
       - name: Build
         run: make -j4 -f Makefile.mac zip BUILD="$PWD/build/mac" QT_DIR="$QT_ROOT_DIR" ARCHS="arm64 x86_64"
@@ -145,7 +145,7 @@ jobs:
           host: linux
           target: desktop
           arch: linux_gcc_64
-          modules: qtserialport
+          modules: qtserialport qtconnectivity
           cache: true
       - name: Get linuxdeploy
         run: |
@@ -185,7 +185,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-base-dev-tools libqt6serialport6-dev \
+          sudo apt-get install -y qt6-base-dev qt6-base-dev-tools libqt6serialport6-dev qt6-connectivity-dev \
             libgl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0 libfuse2t64 xvfb
       - name: Get ARM64 linuxdeploy
         run: |
@@ -225,6 +225,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Qt
-        run: sudo apt-get update && sudo apt-get install -y qt6-base-dev qt6-base-dev-tools libqt6serialport6-dev
+        run: sudo apt-get update && sudo apt-get install -y qt6-base-dev qt6-base-dev-tools libqt6serialport6-dev qt6-connectivity-dev
       - name: Build
         run: make -j4 -f Makefile.linux
