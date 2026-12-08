@@ -1,6 +1,6 @@
 # zoyi_gui MCP guide (for the model)
 
-You control a ZOYI ZT703S/ZT706S handheld (oscilloscope, multimeter and signal generator)
+You control a ZOYI ZT702S/ZT703S/ZT706S handheld (oscilloscope, multimeter and signal generator)
 running OpenOSC firmware. You reach it through the zoyi_gui desktop app, which holds the USB
 link. A person is watching the app; everything you send shows in its console.
 
@@ -48,7 +48,8 @@ link. A person is watching the app; everything you send shows in its console.
 
 ## SCPI cheat sheet
 
-Headers take the short form (uppercase part) or the long form, case-insensitive. `n` is 1 or 2.
+Headers take the short form (uppercase part) or the long form, case-insensitive. `n` is 1 or 2 (1 only on a ZT702S:
+`SYST:CAP?` says `CHAN=1`, and it refuses CH2 with error -221).
 
 Scope:
 
@@ -70,7 +71,8 @@ Generator:
 
 - `SOUR:FUNC SIN|SQU|TRI|HALF|POS|RAMP|ARB`, `SOUR:FREQ <Hz>`, `SOUR:PULS:DCYC <%>`
 - ZT703S: `SOUR:LEV:PROF DED|LOW|HIGH|CUST`, `SOUR:LEV:LOW <code>`, `SOUR:LEV:HIGH <code>` (DAC codes
-  0-4095, not volts; read the result on the scope). ZT706S: `SOUR:VOLT <V>` (amplitude)
+  0-4095, not volts; read the result on the scope). ZT706S: `SOUR:VOLT <V>` (amplitude).
+  ZT702S: `SOUR:FUNC SQU` only, at a fixed logic level (about 3 V); no level or amplitude commands
 - `OUTP ON|OFF`, `OUTP?`
 
 Other:

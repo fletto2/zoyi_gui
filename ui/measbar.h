@@ -29,6 +29,7 @@ public slots:
     // Hardware counter (MEAS:FCNT?, trigger channel) at the right end.
     void setCounter(bool known, double hz, int quality, int channel);
     void relabel(); // theme::setChannelsSwapped: names, colors and order
+    void setChannels(int n); // SYST:CAP? CHAN=: CH1 alone on the ZT702S
     // The readouts shown for channel 0/1 (MCP): false with the reason when it shows none.
     bool shown(int ch, meas::Result &out, QString *why) const;
 
@@ -49,6 +50,7 @@ private:
     bool m_on[2] = {false, false};
     QString m_why[2]; // tooltip when a channel has no values
     QList<QLabel *> m_items[2];
+    int m_channels = 2;
     QElapsedTimer m_last;
     QLabel *m_counter = nullptr;
     QString m_counterText;

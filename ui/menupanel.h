@@ -24,7 +24,7 @@ public:
     static constexpr int kTagFirst = 230; // one outstanding read a tag
     static constexpr int kTagLast = 255;
 
-    void setAvailable(bool cont, bool menu, bool looks); // from SYST:CAP?
+    void setAvailable(bool cont, bool menu, bool looks, int channels = 2); // from SYST:CAP?
     void setActive(bool on);                             // connected and the dock shown
     void reset();                                        // link closed
     void onReply(int tag, const QString &text);
@@ -63,6 +63,7 @@ private:
 
     QVector<Menu> m_menus;
     bool m_cont = false, m_menu = false, m_looks = false, m_active = false;
+    int m_channels = 2; // no Channel 2 menu with one input (ZT702S)
     int m_shown = -1;     // index into m_menus
     unsigned m_epoch = 0; // bumped on every rebuild: replies of an earlier menu are dropped
     QVector<Row> m_rows;

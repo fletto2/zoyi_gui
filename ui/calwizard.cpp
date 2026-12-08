@@ -288,6 +288,13 @@ void CalWizard::setLink(bool scope, const QString &model)
     m_doIntl->setEnabled(is703);
     if (!is703)
         m_doIntl->setChecked(false);
+    m_oneCh = m_model == QLatin1String("ZT702S");
+    m_doMatch->setEnabled(!m_oneCh);
+    m_gainCh->setEnabled(!m_oneCh);
+    if (m_oneCh) {
+        m_doMatch->setChecked(false);
+        m_gainCh->setCurrentIndex(0);
+    }
     m_linkInfo->setText(scope ? tr("Meter: %1, scope mode.").arg(m_model.isEmpty() ? tr("connected") : m_model)
                               : tr("<b>Connect the meter and switch it to Scope.</b>"));
     updateSpan();
@@ -722,6 +729,7 @@ void CalWizard::zeroSweep(bool after)
                     c.offs = p * vdiv;
                     c.prob = 1;
                 }
+                s.ch[1].on = !m_oneCh;
                 s.tscal = 1e-3;
                 measure(s, 3, [this, r, p, vdiv, after](bool ok, const Stats &st, const QString &why) {
                     ZeroRow row;
@@ -768,9 +776,11 @@ void CalWizard::zeroSweep(bool after)
                         return std::isfinite(z.codes[0]) || std::isfinite(z.codes[1]); });
                     if (!any)
                         return fail(tr("Nothing was measured. First failure: %1").arg(m_zeroFail));
-                    QString result = tr("Largest zero error: CH1 %1 codes, CH2 %2 codes (%3).")
-                                         .arg(worst[w][0], 0, 'f', 2).arg(worst[w][1], 0, 'f', 2)
-                                         .arg(after ? tr("after") : tr("before"));
+                    QString result = m_oneCh ? tr("Largest zero error: CH1 %1 codes (%2).")
+                                                   .arg(worst[w][0], 0, 'f', 2).arg(after ? tr("after") : tr("before"))
+                                             : tr("Largest zero error: CH1 %1 codes, CH2 %2 codes (%3).")
+                                                   .arg(worst[w][0], 0, 'f', 2).arg(worst[w][1], 0, 'f', 2)
+                                                   .arg(after ? tr("after") : tr("before"));
                     if (!m_zeroFail.isEmpty()) // the failed rows show "--"
                         result += QLatin1Char(' ') + tr("Some rows failed, the first: %1").arg(m_zeroFail);
                     finishStep(result);

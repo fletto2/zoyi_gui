@@ -1,7 +1,8 @@
-# ZOYI ZT703S / ZT706S desktop app
+# ZOYI ZT702S / ZT703S / ZT706S desktop app
 
 A desktop front end for the ZOYI ZT703S and ZT706S scopemeters running
-[OpenOSC](https://github.com/bve/OpenOSC) firmware. It talks to the meter over
+[OpenOSC](https://github.com/bve/OpenOSC) firmware, and for the ZT702S running its
+[OpenOSC port](https://github.com/bve/OpenOSC-ZT702S). It talks to the meter over
 USB using OpenOSC's SCPI commands and gives you a big, live oscilloscope view
 on your computer, plus panels for the multimeter and the signal generator.
 
@@ -55,6 +56,9 @@ trigger point.
 
 - A ZOYI ZT703S or ZT706S with OpenOSC firmware, version 0.21.9 or later
   (the first release with the desktop SCPI extensions above).
+- Or a ZOYI ZT702S (also sold as XE-702S) with the OpenOSC ZT702S port, 0.23.19-702s or later.
+  It has one input, so the app shows CH1 only (no CH2 controls, XY mode or Bode), and its
+  generator is a square wave at a fixed logic level: frequency and duty only.
 - USB data needs the meter's high-speed clock profile. If the app connects but
   sees no data, check the clock setting on the meter.
 

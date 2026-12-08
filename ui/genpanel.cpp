@@ -41,6 +41,7 @@ GenPanel::GenPanel(QWidget *parent)
     root->addWidget(m_out);
 
     auto *form = new QFormLayout;
+    m_form = form;
     form->setLabelAlignment(Qt::AlignRight);
     form->setHorizontalSpacing(14);
     form->setVerticalSpacing(8);
@@ -97,6 +98,7 @@ GenPanel::GenPanel(QWidget *parent)
     form->addRow(tr("Level"), m_prof);
 
     auto *codes = new QHBoxLayout;
+    m_codes = codes;
     m_low = new QSpinBox(this);
     m_high = new QSpinBox(this);
     for (QSpinBox *s : {m_low, m_high}) {
@@ -125,6 +127,10 @@ GenPanel::GenPanel(QWidget *parent)
     m_path->setToolTip(tr("Active hardware output path"));
     form->addRow(tr("Path"), m_path);
 
+    m_pinLevel = new QLabel(tr("Logic level, about 3 V (fixed)"), this);
+    m_pinLevel->setToolTip(tr("The ZT702S generator is a square wave from a logic pin: only frequency and duty can be set"));
+    form->addRow(tr("Level"), m_pinLevel);
+
     m_startup = new QComboBox(this);
     m_startup->addItems({tr("Off"), tr("Restore last")});
     m_startup->setToolTip(tr("Output state when entering generator mode"));
@@ -141,6 +147,7 @@ GenPanel::GenPanel(QWidget *parent)
     note->setWordWrap(true);
     root->addWidget(note);
     root->addStretch(1);
+    setGenerator(QString());
 }
 
 void GenPanel::setActive(bool on)
@@ -151,6 +158,21 @@ void GenPanel::setActive(bool on)
         readAll();
 }
 
+void GenPanel::setGenerator(const QString &gen)
+{
+    m_pin = gen == QLatin1String("PIN");
+    m_shape->setEnabled(!m_pin);
+    m_freq->setRange(m_pin ? 0.1 : 0.001, m_pin ? 5e6 : 10e6);
+    // Widget by widget: QFormLayout::setRowVisible needs Qt 6.4 (the Windows 7 build is Qt 5.15).
+    const QList<QWidget *> dac = {m_prof, m_low, m_high, m_drive, m_path,
+                                  m_form->labelForField(m_prof), m_form->labelForField(m_codes),
+                                  m_form->labelForField(m_drive), m_form->labelForField(m_path)};
+    for (QWidget *w : dac)
+        w->setVisible(!m_pin);
+    m_pinLevel->setVisible(m_pin);
+    m_form->labelForField(m_pinLevel)->setVisible(m_pin);
+}
+
 void GenPanel::readAll()
 {
     if (!m_active)
@@ -159,8 +181,11 @@ void GenPanel::readAll()
                                     "SOUR:LEV:PROF?", "SOUR:LEV:LOW?",  "SOUR:LEV:HIGH?",
                                     "SOUR:SQU:DRIV?", "SOUR:LEV:PATH?", "OUTP?",
                                     "OUTP:STAR?"};
-    for (int i = 0; i < 10; ++i)
+    for (int i = 0; i < 10; ++i) {
+        if (m_pin && TFunc + i >= TProf && TFunc + i <= TPath)
+            continue; // no DAC levels: refused (-241)
         emit wantRequest(TFunc + i, QString::fromLatin1(q[i]), false);
+    }
 }
 
 void GenPanel::set(const QString &cmd)

@@ -89,6 +89,14 @@ void MeasBar::relabel()
     paintValues();
 }
 
+void MeasBar::setChannels(int n)
+{
+    if (n == m_channels)
+        return;
+    m_channels = n;
+    relabel();
+}
+
 void MeasBar::rebuild()
 {
     while (QLayoutItem *it = m_line->takeAt(0)) {
@@ -101,6 +109,8 @@ void MeasBar::rebuild()
     for (int d = 0; d < 2; ++d) {
         const int c = theme::physicalChannel(d); // the meter's screen order
         m_items[c].clear();
+        if (c >= m_channels)
+            continue;
         if (d == 1) {
             auto *sep = new QFrame(this);
             sep->setObjectName(QStringLiteral("measSep"));

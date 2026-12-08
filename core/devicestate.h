@@ -66,6 +66,8 @@ struct DeviceCaps {
     QString model, fw;  // its MODEL= and FW=
     QStringList data;   // its DATA= kinds (WAVE, SPEC, BODE, ...)
     QStringList cal;    // its CAL= procedures SYST:CAL starts (ZERO, GAIN, INT)
+    int channels = 2;   // its CHAN= scope inputs (1 on the ZT702S)
+    QString gen;        // its GEN=: DAC, SERIAL, or PIN (ZT702S: a logic-level square)
     bool spec = false;  // WAV:SPECtrum? (FFT view bins)
     bool bode = false;  // BODE:STATe? / BODE:DATA?
     bool bodeCtl = false; // BODE:ACT / BODE:CONT (sweep started and set up from here)
@@ -93,6 +95,10 @@ struct DeviceCaps {
                 data = value.split(QLatin1Char(';'), Qt::SkipEmptyParts);
             else if (key == QLatin1String("CAL"))
                 cal = value.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+            else if (key == QLatin1String("CHAN"))
+                channels = value == QLatin1String("1") ? 1 : 2;
+            else if (key == QLatin1String("GEN"))
+                gen = value;
         }
         spec = data.contains(QLatin1String("SPEC"));
         bode = data.contains(QLatin1String("BODE"));

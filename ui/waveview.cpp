@@ -179,6 +179,7 @@ WaveView::WaveView(QWidget *parent)
         fade->setChecked(m_persist);
         inf->setChecked(m_infinite);
         xy->setChecked(m_xy);
+        xy->setVisible(m_xyAllowed);
         auto *grp = new QActionGroup(&m);
         grp->addAction(sinc);
         grp->addAction(line);
@@ -718,7 +719,7 @@ void WaveView::renderLive(bool fresh)
     drawClock.start();
     QPainter lp(&m_live);
     lp.setRenderHint(QPainter::Antialiasing, true);
-    if (m_xy)
+    if (m_xy && m_xyAllowed)
         drawXY(lp, grid());
     else
         drawTraces(lp, grid());
