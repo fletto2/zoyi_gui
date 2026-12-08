@@ -3,7 +3,8 @@
 #ifdef ZOYI_HAS_BLUETOOTH
 
 #include <QMetaObject>
-#include <QPointer>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QTimer>
 
 #if defined(ZOYI_HAS_WINRT_BLE)
@@ -18,6 +19,8 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
+#include <utility>
 
 // Named namespace (external linkage) is mandatory for COM ABI structs:
 // inside an anonymous namespace, GCC -O2 sees zero subclasses in this TU and
@@ -153,30 +156,6 @@ struct IDeviceInformationPairingAbi : IInspectableAbi {
     virtual HRESULT STDMETHODCALLTYPE PairWithProtectionLevelAsync(int32_t level, IAsyncOperationAbi<IDevicePairingResultAbi *> **op) = 0;
 };
 
-struct IDeviceInformationCustomPairingAbi : IInspectableAbi {
-    virtual HRESULT STDMETHODCALLTYPE PairAsync(uint32_t kinds, IAsyncOperationAbi<IDevicePairingResultAbi *> **op) = 0;
-    virtual HRESULT STDMETHODCALLTYPE PairWithProtectionLevelAsync(uint32_t kinds, int32_t level, IAsyncOperationAbi<IDevicePairingResultAbi *> **op) = 0;
-    virtual HRESULT STDMETHODCALLTYPE PairWithProtectionLevelAndSettingsAsync(uint32_t kinds, int32_t level, void *settings, IAsyncOperationAbi<IDevicePairingResultAbi *> **op) = 0;
-    virtual HRESULT STDMETHODCALLTYPE add_PairingRequested(void *handler, EventToken *token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE remove_PairingRequested(EventToken token) = 0;
-};
-
-struct IDeviceInformationPairing2Abi : IInspectableAbi {
-    virtual HRESULT STDMETHODCALLTYPE get_ProtectionLevel(int32_t *) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_Custom(IDeviceInformationCustomPairingAbi **value) = 0;
-    virtual HRESULT STDMETHODCALLTYPE PairWithProtectionLevelAndSettingsAsync(int32_t, void *, void **) = 0;
-    virtual HRESULT STDMETHODCALLTYPE UnpairAsync(void **) = 0;
-};
-
-struct IDevicePairingRequestedEventArgsAbi : IInspectableAbi {
-    virtual HRESULT STDMETHODCALLTYPE get_DeviceInformation(void **) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_PairingKind(uint32_t *value) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_Pin(HString *value) = 0;
-    virtual HRESULT STDMETHODCALLTYPE Accept() = 0;
-    virtual HRESULT STDMETHODCALLTYPE AcceptWithPin(HString pin) = 0;
-    virtual HRESULT STDMETHODCALLTYPE GetDeferral(void **) = 0;
-};
-
 struct IBluetoothLEDevice3Abi : IInspectableAbi {
     virtual HRESULT STDMETHODCALLTYPE get_DeviceAccessInformation(void **) = 0;
     virtual HRESULT STDMETHODCALLTYPE RequestAccessAsync(void **) = 0;
@@ -306,19 +285,25 @@ struct WinRtApi {
     FnGetRawBuf getStringRawBuffer = nullptr;
     bool ok = false;
 
+    // GetProcAddress returns one function type for every export.
+    template <typename Fn> static Fn proc(HMODULE mod, const char *name)
+    {
+        return reinterpret_cast<Fn>(reinterpret_cast<void (*)()>(GetProcAddress(mod, name)));
+    }
+
     static const WinRtApi &get()
     {
         static WinRtApi api = [] {
             WinRtApi a;
-            HMODULE mod = LoadLibraryW(L"combase.dll");
+            HMODULE mod = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!mod)
                 return a;
-            a.roInitialize = reinterpret_cast<FnRoInit>(GetProcAddress(mod, "RoInitialize"));
-            a.roActivateInstance = reinterpret_cast<FnRoActivate>(GetProcAddress(mod, "RoActivateInstance"));
-            a.roGetActivationFactory = reinterpret_cast<FnRoGetFactory>(GetProcAddress(mod, "RoGetActivationFactory"));
-            a.createString = reinterpret_cast<FnCreateStr>(GetProcAddress(mod, "WindowsCreateString"));
-            a.deleteString = reinterpret_cast<FnDeleteStr>(GetProcAddress(mod, "WindowsDeleteString"));
-            a.getStringRawBuffer = reinterpret_cast<FnGetRawBuf>(GetProcAddress(mod, "WindowsGetStringRawBuffer"));
+            a.roInitialize = proc<FnRoInit>(mod, "RoInitialize");
+            a.roActivateInstance = proc<FnRoActivate>(mod, "RoActivateInstance");
+            a.roGetActivationFactory = proc<FnRoGetFactory>(mod, "RoGetActivationFactory");
+            a.createString = proc<FnCreateStr>(mod, "WindowsCreateString");
+            a.deleteString = proc<FnDeleteStr>(mod, "WindowsDeleteString");
+            a.getStringRawBuffer = proc<FnGetRawBuf>(mod, "WindowsGetStringRawBuffer");
             a.ok = a.roInitialize && a.roActivateInstance && a.roGetActivationFactory
                    && a.createString && a.deleteString && a.getStringRawBuffer;
             return a;
@@ -455,6 +440,33 @@ private:
     Fn m_fn;
 };
 
+// WinRT raises its callbacks on thread-pool threads, where the QObject may already be going away.
+// They post through this relay, which the object closes first thing in its destructor.
+class UiRelay {
+public:
+    explicit UiRelay(QObject *target) : m_target(target) {}
+    void close()
+    {
+        const QMutexLocker lock(&m_mutex);
+        m_target = nullptr;
+    }
+    bool alive() const
+    {
+        const QMutexLocker lock(&m_mutex);
+        return m_target != nullptr;
+    }
+    template <typename Fn> void run(Fn &&fn)
+    {
+        const QMutexLocker lock(&m_mutex);
+        if (m_target)
+            QMetaObject::invokeMethod(m_target, std::forward<Fn>(fn), Qt::QueuedConnection);
+    }
+
+private:
+    mutable QMutex m_mutex;
+    QObject *m_target;
+};
+
 QString formatBtAddr(uint64_t addr)
 {
     return QStringLiteral("%1:%2:%3:%4:%5:%6")
@@ -543,12 +555,14 @@ struct BleScanner::Impl {
     EventToken rxToken{};
     QTimer timer;
     bool active = false;
+    std::shared_ptr<UiRelay> relay;
 };
 
 BleScanner::BleScanner(QObject *parent)
     : QObject(parent)
     , d(new Impl)
 {
+    d->relay = std::make_shared<UiRelay>(this);
     d->timer.setSingleShot(true);
     connect(&d->timer, &QTimer::timeout, this, [this] {
         stop();
@@ -558,6 +572,7 @@ BleScanner::BleScanner(QObject *parent)
 
 BleScanner::~BleScanner()
 {
+    d->relay->close();
     stop();
     delete d;
 }
@@ -590,11 +605,12 @@ void BleScanner::start(int timeoutMs)
     // Active scanning requests scan responses so OpenOSC-xxxxxx local names are received.
     d->watcher->put_ScanningMode(1);
 
-    QPointer<BleScanner> self(this);
+    BleScanner *self = this;
+    const auto post = d->relay;
     auto *handler = new WinRtDelegate<IBluetoothLEAdvertisementWatcherAbi *, IBluetoothLEAdvertisementReceivedEventArgsAbi *>(
         kIidHandlerAdvReceived,
-        [self](IBluetoothLEAdvertisementWatcherAbi *, IBluetoothLEAdvertisementReceivedEventArgsAbi *args) {
-            if (!args || !self)
+        [post, self](IBluetoothLEAdvertisementWatcherAbi *, IBluetoothLEAdvertisementReceivedEventArgsAbi *args) {
+            if (!args || !post->alive())
                 return;
             uint64_t addr = 0;
             int16_t rssi = 0;
@@ -624,10 +640,10 @@ void BleScanner::start(int timeoutMs)
                     }
                 }
             }
-            QMetaObject::invokeMethod(self, [self, dev] {
+            post->run([self, dev] {
                 if (self && self->d->active)
                     emit self->deviceFound(dev);
-            }, Qt::QueuedConnection);
+            });
         });
     hr = d->watcher->add_Received(handler, &d->rxToken);
     handler->Release();
@@ -675,9 +691,12 @@ struct BleUartLink::Impl {
     EventToken connToken{};
     EventToken notifyToken{};
     QString displayName;
+    QString resolvedId;
+    QString resolvedName;
     unsigned gen = 0;
     int chunkSize = kBleDefaultChunk;
     bool open = false;
+    std::shared_ptr<UiRelay> relay;
 
     void startFromAddress(BleUartLink *q, uint64_t addr, unsigned myGen);
     void checkPairingOrDiscover(BleUartLink *q, unsigned myGen);
@@ -690,10 +709,12 @@ BleUartLink::BleUartLink(QObject *parent)
     : QObject(parent)
     , d(new Impl)
 {
+    d->relay = std::make_shared<UiRelay>(this);
 }
 
 BleUartLink::~BleUartLink()
 {
+    d->relay->close();
     disconnectLink();
     delete d;
 }
@@ -706,6 +727,16 @@ bool BleUartLink::isOpen() const
 int BleUartLink::chunkSize() const
 {
     return d->chunkSize;
+}
+
+QString BleUartLink::resolvedId() const
+{
+    return d->resolvedId;
+}
+
+QString BleUartLink::resolvedName() const
+{
+    return d->resolvedName;
 }
 
 void BleUartLink::disconnectLink()
@@ -752,8 +783,11 @@ void BleUartLink::connectTo(const QString &targetId, const QString &targetName)
     }
     const unsigned myGen = d->gen;
     d->displayName = targetName.isEmpty() ? targetId : targetName;
+    d->resolvedId.clear();
+    d->resolvedName = targetName;
     uint64_t addr = 0;
     if (parseBtAddr(targetId, addr)) {
+        d->resolvedId = formatBtAddr(addr);
         emit status(QStringLiteral("connecting BLE %1").arg(targetName.isEmpty() ? targetId : targetName));
         d->startFromAddress(this, addr, myGen);
         return;
@@ -767,6 +801,8 @@ void BleUartLink::connectTo(const QString &targetId, const QString &targetName)
         if (!dev.name.isEmpty() && dev.name.compare(targetId, Qt::CaseInsensitive) == 0) {
             uint64_t foundAddr = 0;
             if (parseBtAddr(dev.id, foundAddr)) {
+                d->resolvedId = formatBtAddr(foundAddr);
+                d->resolvedName = dev.name;
                 d->scanner->stop();
                 emit status(QStringLiteral("connecting BLE %1 (%2)").arg(dev.name, dev.id));
                 d->startFromAddress(this, foundAddr, myGen);
@@ -803,15 +839,16 @@ void BleUartLink::Impl::startFromAddress(BleUartLink *q, uint64_t addr, unsigned
         emit q->errorOccurred(QObject::tr("BLE connect request failed (0x%1)").arg(uint32_t(hr), 8, 16, QLatin1Char('0')));
         return;
     }
-    QPointer<BleUartLink> self(q);
+    BleUartLink *self = q;
+    const auto post = q->d->relay;
     auto *done = new WinRtDelegate<IAsyncOperationAbi<IBluetoothLEDeviceAbi *> *, int32_t>(
         kIidOpDoneBleDevice,
-        [self, myGen](IAsyncOperationAbi<IBluetoothLEDeviceAbi *> *asyncOp, int32_t asyncStatus) {
+        [post, self, myGen](IAsyncOperationAbi<IBluetoothLEDeviceAbi *> *asyncOp, int32_t asyncStatus) {
             IBluetoothLEDeviceAbi *rawDev = nullptr;
             HRESULT r = (asyncStatus == 1 && asyncOp) ? asyncOp->GetResults(&rawDev) : E_FAIL;
             ComPtr<IBluetoothLEDeviceAbi> devPtr(rawDev);
-            QMetaObject::invokeMethod(self, [self, myGen, r, devPtr]() mutable {
-                if (!self || myGen != self->d->gen)
+            post->run([post, self, myGen, r, devPtr]() mutable {
+                if (myGen != self->d->gen)
                     return;
                 if (FAILED(r) || !devPtr) {
                     emit self->errorOccurred(QObject::tr("BLE device could not be opened (is Bluetooth LE enabled on the meter?)"));
@@ -820,23 +857,23 @@ void BleUartLink::Impl::startFromAddress(BleUartLink *q, uint64_t addr, unsigned
                 self->d->dev = std::move(devPtr);
                 auto *connHandler = new WinRtDelegate<IBluetoothLEDeviceAbi *, IInspectableAbi *>(
                     kIidHandlerConnChanged,
-                    [self, myGen](IBluetoothLEDeviceAbi *sender, IInspectableAbi *) {
-                        if (!sender || !self)
+                    [post, self, myGen](IBluetoothLEDeviceAbi *sender, IInspectableAbi *) {
+                        if (!sender || !post->alive())
                             return;
                         int32_t st = 0;
                         if (SUCCEEDED(sender->get_ConnectionStatus(&st)) && st == 0) {
-                            QMetaObject::invokeMethod(self, [self, myGen] {
-                                if (self && myGen == self->d->gen && self->d->open) {
+                            post->run([self, myGen] {
+                                if (myGen == self->d->gen && self->d->open) {
                                     self->d->open = false;
                                     emit self->disconnected();
                                 }
-                            }, Qt::QueuedConnection);
+                            });
                         }
                     });
                 self->d->dev->add_ConnectionStatusChanged(connHandler, &self->d->connToken);
                 connHandler->Release();
                 self->d->checkPairingOrDiscover(self, myGen);
-            }, Qt::QueuedConnection);
+            });
         });
     hr = op->put_Completed(done);
     done->Release();
@@ -884,10 +921,11 @@ void BleUartLink::Impl::queryNusService(BleUartLink *q, unsigned myGen)
         emit q->errorOccurred(QObject::tr("GATT service discovery failed (0x%1)").arg(uint32_t(hr), 8, 16, QLatin1Char('0')));
         return;
     }
-    QPointer<BleUartLink> self(q);
+    BleUartLink *self = q;
+    const auto post = q->d->relay;
     auto *done = new WinRtDelegate<IAsyncOperationAbi<IGattDeviceServicesResultAbi *> *, int32_t>(
         kIidOpDoneServices,
-        [self, myGen](IAsyncOperationAbi<IGattDeviceServicesResultAbi *> *asyncOp, int32_t asyncStatus) {
+        [post, self, myGen](IAsyncOperationAbi<IGattDeviceServicesResultAbi *> *asyncOp, int32_t asyncStatus) {
             IGattDeviceServicesResultAbi *rawRes = nullptr;
             HRESULT r = (asyncStatus == 1 && asyncOp) ? asyncOp->GetResults(&rawRes) : E_FAIL;
             ComPtr<IGattDeviceServicesResultAbi> res(rawRes);
@@ -905,7 +943,7 @@ void BleUartLink::Impl::queryNusService(BleUartLink *q, unsigned myGen)
                     }
                 }
             }
-            QMetaObject::invokeMethod(self, [self, myGen, gattSt, svc3]() mutable {
+            post->run([self, myGen, gattSt, svc3]() mutable {
                 if (!self || myGen != self->d->gen)
                     return;
                 if (gattSt != 0) {
@@ -923,7 +961,7 @@ void BleUartLink::Impl::queryNusService(BleUartLink *q, unsigned myGen)
                         self->d->chunkSize = qBound(kBleDefaultChunk, int(pdu) - 3, kBleMaxChunk);
                 }
                 self->d->queryCharacteristics(self, myGen);
-            }, Qt::QueuedConnection);
+            });
         });
     hr = op->put_Completed(done);
     done->Release();
@@ -939,10 +977,11 @@ void BleUartLink::Impl::queryCharacteristics(BleUartLink *q, unsigned myGen)
         emit q->errorOccurred(QObject::tr("GATT RX characteristic query failed"));
         return;
     }
-    QPointer<BleUartLink> self(q);
+    BleUartLink *self = q;
+    const auto post = q->d->relay;
     auto *doneRx = new WinRtDelegate<IAsyncOperationAbi<IGattCharacteristicsResultAbi *> *, int32_t>(
         kIidOpDoneChars,
-        [self, myGen](IAsyncOperationAbi<IGattCharacteristicsResultAbi *> *asyncOp, int32_t asyncStatus) {
+        [post, self, myGen](IAsyncOperationAbi<IGattCharacteristicsResultAbi *> *asyncOp, int32_t asyncStatus) {
             IGattCharacteristicsResultAbi *rawRes = nullptr;
             HRESULT r = (asyncStatus == 1 && asyncOp) ? asyncOp->GetResults(&rawRes) : E_FAIL;
             ComPtr<IGattCharacteristicsResultAbi> res(rawRes);
@@ -960,7 +999,7 @@ void BleUartLink::Impl::queryCharacteristics(BleUartLink *q, unsigned myGen)
                     }
                 }
             }
-            QMetaObject::invokeMethod(self, [self, myGen, gattSt, ch]() mutable {
+            post->run([post, self, myGen, gattSt, ch]() mutable {
                 if (!self || myGen != self->d->gen)
                     return;
                 if (gattSt != 0 || !ch) {
@@ -977,7 +1016,7 @@ void BleUartLink::Impl::queryCharacteristics(BleUartLink *q, unsigned myGen)
                 }
                 auto *doneTx = new WinRtDelegate<IAsyncOperationAbi<IGattCharacteristicsResultAbi *> *, int32_t>(
                     kIidOpDoneChars,
-                    [self, myGen](IAsyncOperationAbi<IGattCharacteristicsResultAbi *> *op2, int32_t st2) {
+                    [post, self, myGen](IAsyncOperationAbi<IGattCharacteristicsResultAbi *> *op2, int32_t st2) {
                         IGattCharacteristicsResultAbi *rawRes2 = nullptr;
                         HRESULT r2 = (st2 == 1 && op2) ? op2->GetResults(&rawRes2) : E_FAIL;
                         ComPtr<IGattCharacteristicsResultAbi> res2(rawRes2);
@@ -995,7 +1034,7 @@ void BleUartLink::Impl::queryCharacteristics(BleUartLink *q, unsigned myGen)
                                 }
                             }
                         }
-                        QMetaObject::invokeMethod(self, [self, myGen, gs2, txCh]() mutable {
+                        post->run([self, myGen, gs2, txCh]() mutable {
                             if (!self || myGen != self->d->gen)
                                 return;
                             if (gs2 != 0 || !txCh) {
@@ -1005,13 +1044,13 @@ void BleUartLink::Impl::queryCharacteristics(BleUartLink *q, unsigned myGen)
                             }
                             self->d->txChar = std::move(txCh);
                             self->d->enableNotifications(self, myGen);
-                        }, Qt::QueuedConnection);
+                        });
                     });
                 txHr = txOp->put_Completed(doneTx);
                 doneTx->Release();
                 if (FAILED(txHr))
                     emit self->errorOccurred(QObject::tr("GATT TX characteristic async failed"));
-            }, Qt::QueuedConnection);
+            });
         });
     hr = op->put_Completed(doneRx);
     doneRx->Release();
@@ -1021,11 +1060,12 @@ void BleUartLink::Impl::queryCharacteristics(BleUartLink *q, unsigned myGen)
 
 void BleUartLink::Impl::enableNotifications(BleUartLink *q, unsigned myGen)
 {
-    QPointer<BleUartLink> self(q);
+    BleUartLink *self = q;
+    const auto post = q->d->relay;
     auto *valHandler = new WinRtDelegate<IGattCharacteristicAbi *, IGattValueChangedEventArgsAbi *>(
         kIidHandlerValChanged,
-        [self, myGen](IGattCharacteristicAbi *, IGattValueChangedEventArgsAbi *args) {
-            if (!args || !self)
+        [post, self, myGen](IGattCharacteristicAbi *, IGattValueChangedEventArgsAbi *args) {
+            if (!args || !post->alive())
                 return;
             ComPtr<IBufferAbi> buf;
             if (FAILED(args->get_CharacteristicValue(buf.put())) || !buf)
@@ -1033,10 +1073,10 @@ void BleUartLink::Impl::enableNotifications(BleUartLink *q, unsigned myGen)
             const QByteArray data = bufferToBytes(buf.get());
             if (data.isEmpty())
                 return;
-            QMetaObject::invokeMethod(self, [self, myGen, data] {
+            post->run([self, myGen, data] {
                 if (self && myGen == self->d->gen && self->d->open)
                     emit self->dataReceived(data);
-            }, Qt::QueuedConnection);
+            });
         });
     HRESULT hr = txChar->add_ValueChanged(valHandler, &notifyToken);
     valHandler->Release();
@@ -1054,10 +1094,10 @@ void BleUartLink::Impl::enableNotifications(BleUartLink *q, unsigned myGen)
     }
     auto *done = new WinRtDelegate<IAsyncOperationAbi<int32_t> *, int32_t>(
         kIidOpDoneGattStatus,
-        [self, myGen](IAsyncOperationAbi<int32_t> *asyncOp, int32_t asyncStatus) {
+        [post, self, myGen](IAsyncOperationAbi<int32_t> *asyncOp, int32_t asyncStatus) {
             int32_t gattSt = -1;
             HRESULT r = (asyncStatus == 1 && asyncOp) ? asyncOp->GetResults(&gattSt) : E_FAIL;
-            QMetaObject::invokeMethod(self, [self, myGen, r, gattSt] {
+            post->run([self, myGen, r, gattSt] {
                 if (!self || myGen != self->d->gen)
                     return;
                 if (FAILED(r) || gattSt != 0) {
@@ -1071,7 +1111,7 @@ void BleUartLink::Impl::enableNotifications(BleUartLink *q, unsigned myGen)
                 }
                 self->d->open = true;
                 emit self->connected(self->d->chunkSize);
-            }, Qt::QueuedConnection);
+            });
         });
     hr = op->put_Completed(done);
     done->Release();
@@ -1099,13 +1139,14 @@ void BleUartLink::writeChunk(const QByteArray &chunk)
     }
     const unsigned myGen = d->gen;
     const int nBytes = chunk.size();
-    QPointer<BleUartLink> self(this);
+    BleUartLink *self = this;
+    const auto post = d->relay;
     auto *done = new WinRtDelegate<IAsyncOperationAbi<int32_t> *, int32_t>(
         kIidOpDoneGattStatus,
-        [self, myGen, nBytes](IAsyncOperationAbi<int32_t> *asyncOp, int32_t asyncStatus) {
+        [post, self, myGen, nBytes](IAsyncOperationAbi<int32_t> *asyncOp, int32_t asyncStatus) {
             int32_t gattSt = -1;
             HRESULT r = (asyncStatus == 1 && asyncOp) ? asyncOp->GetResults(&gattSt) : E_FAIL;
-            QMetaObject::invokeMethod(self, [self, myGen, nBytes, r, gattSt] {
+            post->run([self, myGen, nBytes, r, gattSt] {
                 if (!self || myGen != self->d->gen || !self->d->open)
                     return;
                 if (FAILED(r) || gattSt != 0) {
@@ -1113,7 +1154,7 @@ void BleUartLink::writeChunk(const QByteArray &chunk)
                     return;
                 }
                 emit self->chunkWritten(nBytes);
-            }, Qt::QueuedConnection);
+            });
         });
     hr = op->put_Completed(done);
     done->Release();
@@ -1248,6 +1289,8 @@ struct BleUartLink::Impl {
     QLowEnergyCharacteristic txChar;
     QString targetId;
     QString targetName;
+    QString resolvedId;
+    QString resolvedName;
     int chunkSize = kBleDefaultChunk;
     bool open = false;
 
@@ -1274,6 +1317,16 @@ bool BleUartLink::isOpen() const
 int BleUartLink::chunkSize() const
 {
     return d->chunkSize;
+}
+
+QString BleUartLink::resolvedId() const
+{
+    return d->resolvedId;
+}
+
+QString BleUartLink::resolvedName() const
+{
+    return d->resolvedName;
 }
 
 void BleUartLink::disconnectLink()
@@ -1307,6 +1360,8 @@ void BleUartLink::connectTo(const QString &targetId, const QString &targetName)
     disconnectLink();
     d->targetId = targetId;
     d->targetName = targetName;
+    d->resolvedId.clear();
+    d->resolvedName = targetName;
     emit status(QStringLiteral("scanning BLE for %1").arg(targetName.isEmpty() ? targetId : targetName));
     d->scan = new QBluetoothDeviceDiscoveryAgent(this);
     d->scan->setLowEnergyDiscoveryTimeout(10000);
@@ -1350,6 +1405,11 @@ void BleUartLink::connectTo(const QString &targetId, const QString &targetName)
 
 void BleUartLink::Impl::connectInfo(BleUartLink *q, const QBluetoothDeviceInfo &info)
 {
+    resolvedId = !info.address().isNull()
+                     ? info.address().toString()
+                     : info.deviceUuid().toString(QUuid::WithoutBraces);
+    if (!info.name().trimmed().isEmpty())
+        resolvedName = info.name().trimmed();
     emit q->status(QStringLiteral("connecting BLE %1").arg(info.name().isEmpty() ? targetId : info.name()));
     ctrl = QLowEnergyController::createCentral(info, q);
     if (!ctrl) {

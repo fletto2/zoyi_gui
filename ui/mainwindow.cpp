@@ -865,7 +865,8 @@ void MainWindow::refreshPorts()
     if (!m_cliPort.isEmpty() && ScpiClient::isNetworkTarget(m_cliPort) && !wireless.contains(m_cliPort))
         wireless.prepend(m_cliPort);
     for (const QString &w : wireless)
-        m_ports->addItem(ScpiClient::formatTargetLabel(w), w);
+        if (ScpiClient::hasBluetoothSupport() || !ScpiClient::isBleTarget(w)) // a build without Bluetooth can't open it
+            m_ports->addItem(ScpiClient::formatTargetLabel(w), w);
     if (m_ports->count() == 0)
         m_ports->addItem(m_allPortsAct->isChecked() ? tr("No serial ports") : tr("No ZOYI meter found"), QString());
     m_ports->addItem(tr("Wireless..."), QString::fromLatin1(kWirelessItemData));
@@ -1259,8 +1260,17 @@ void MainWindow::onOpened(const QString &port)
     if (port != m_lastPort)
         m_parOurs = false; // another meter: a parallel mode found there is not ours
     m_port = port;
-    if (ScpiClient::isNetworkTarget(port))
+    if (ScpiClient::isNetworkTarget(port)) {
+        // If a name-only ble://<name> target resolved to ble://<addr>?name=<name>, replace the old name entry.
+        QString bleId, bleName;
+        if (ScpiClient::parseBleTarget(port, bleId, bleName) && !bleName.isEmpty())
+            m_wirelessTargets.removeAll(ScpiClient::makeBleTarget(bleName));
         rememberWirelessTarget(port);
+        refreshPorts();
+        const int idx = m_ports->findData(port);
+        if (idx >= 0)
+            m_ports->setCurrentIndex(idx);
+    }
     m_connect->setText(tr("Disconnect"));
     m_connect->setEnabled(true);
     m_connect->setProperty("cls", QStringLiteral("stop"));

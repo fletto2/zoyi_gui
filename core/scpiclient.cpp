@@ -796,6 +796,14 @@ void ScpiClient::onBleConnected(int chunkSize)
     m_wireQueued = 0;
     m_wireDone = 0;
     m_bleChunkSize = qMax(kBleDefaultChunk, chunkSize);
+    if (m_ble && !m_ble->resolvedId().isEmpty()) {
+        QString curId, curName;
+        parseBleTarget(m_target, curId, curName);
+        const QString name = !m_ble->resolvedName().isEmpty() ? m_ble->resolvedName()
+                             : !curName.isEmpty() ? curName
+                             : (curId.compare(m_ble->resolvedId(), Qt::CaseInsensitive) != 0 ? curId : QString());
+        m_target = makeBleTarget(m_ble->resolvedId(), name);
+    }
     emit traffic(QStringLiteral(". link up %1 (BLE, %2 B/chunk)").arg(m_target).arg(m_bleChunkSize));
     emit opened(m_target);
     pump();

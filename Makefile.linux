@@ -14,7 +14,8 @@
 
 QT_DIR   ?=
 ifeq ($(QT_DIR),)
-HAS_BT   := $(shell pkg-config --exists Qt6Bluetooth && echo 1)
+# Bluetooth only with the default Qt 6 packages: a PKGS override picks its own Qt.
+HAS_BT   := $(if $(filter undefined,$(origin PKGS)),$(shell pkg-config --exists Qt6Bluetooth && echo 1))
 PKGS     ?= Qt6Widgets Qt6SerialPort Qt6Network $(if $(HAS_BT),Qt6Bluetooth)
 MOC      ?= $(shell pkg-config --variable=libexecdir Qt6Core)/moc
 QT_CFLAGS := $(shell pkg-config --cflags $(PKGS)) $(if $(HAS_BT),-DZOYI_HAS_BLUETOOTH -DZOYI_HAS_QT_BLUETOOTH)

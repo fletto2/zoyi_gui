@@ -47,6 +47,8 @@ public:
     void disconnectLink();
     bool isOpen() const;
     int chunkSize() const;
+    QString resolvedId() const;
+    QString resolvedName() const;
     void writeChunk(const QByteArray &chunk);
 
 signals:

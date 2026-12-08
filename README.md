@@ -124,8 +124,10 @@ then pick **Wireless...** from the port dropdown (or **... → Connect wireless.
   then connect to `127.0.0.1:5025`).
 - **Bluetooth LE (direct, Nordic UART):** scans for nearby OpenOSC modules and connects
   directly over BLE without a Python bridge (Windows 10+, macOS 12+, Linux with BlueZ;
-  not available on the Windows 7 build). When pairing for the first time, enter the 6-digit
-  **BLE PIN** shown on the meter.
+  not available on the Windows 7 build). The first time, pair with the 6-digit **BLE PIN**
+  shown on the meter: macOS and Linux ask for it when connecting; on Windows pair the meter
+  first in **Settings → Bluetooth & devices** (the dialog's **Bluetooth Settings...** button
+  opens it).
 
 Recent wireless targets are saved in the port dropdown for one-click reconnect. On a
 wireless link, switching between Scope, DMM and Generator keeps the session open without
