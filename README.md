@@ -131,7 +131,8 @@ then pick **Wireless...** from the port dropdown (or **... → Connect wireless.
   not available on the Windows 7 build). The first time, pair with the 6-digit **BLE PIN**
   shown on the meter: macOS and Linux ask for it when connecting; on Windows pair the meter
   first in **Settings → Bluetooth & devices** (the dialog's **Bluetooth Settings...** button
-  opens it).
+  opens it). Tested on Windows with a real module; the macOS and Linux
+  side is experimental: it builds, but nobody has tried it on a meter yet.
 
 Recent wireless targets are saved in the port dropdown for one-click reconnect. On a
 wireless link, switching between Scope, DMM and Generator keeps the session open without
