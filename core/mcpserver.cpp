@@ -494,7 +494,7 @@ void McpServer::handleMessage(const QJsonObject &message, const Done &done)
                          {QStringLiteral("title"), QStringLiteral("Zoyi GUI")},
                          {QStringLiteral("version"), QStringLiteral(ZOYI_GUI_VERSION)}}},
             {QStringLiteral("instructions"),
-             QStringLiteral("Controls a ZOYI ZT703S/ZT706S running OpenOSC through the Zoyi GUI app, which "
+             QStringLiteral("Controls a ZOYI ZT702S/ZT703S/ZT706S running OpenOSC through the Zoyi GUI app, which "
                             "holds the USB link. Call get_status first. The meter is in one mode at a time "
                             "(scope, dmm, generator): set_mode changes it. dmm_* tools need DMM mode, "
                             "scope_measurements needs scope mode. scpi_query and scpi_command reach any other "

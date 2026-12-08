@@ -114,19 +114,22 @@ MenuPanel::MenuPanel(QWidget *parent)
     reset();
 }
 
-void MenuPanel::setAvailable(bool cont, bool menu, bool looks)
+void MenuPanel::setAvailable(bool cont, bool menu, bool looks, int channels)
 {
-    if (cont == m_cont && menu == m_menu && looks == m_looks && m_pick->count())
+    if (cont == m_cont && menu == m_menu && looks == m_looks && channels == m_channels && m_pick->count())
         return;
     m_cont = cont;
     m_menu = menu;
     m_looks = looks;
+    m_channels = channels;
     const int keep = m_shown;
     {
         const QSignalBlocker b(m_pick);
         m_pick->clear();
         for (int i = 0; i < m_menus.size(); ++i) {
             const int n = m_menus[i].needs;
+            if (channels < 2 && m_menus[i].prefix == QLatin1String("CHAN2:CONT"))
+                continue;
             if ((n == 0 && cont) || (n == 1 && menu) || (n == 2 && looks))
                 m_pick->addItem(m_menus[i].title, i);
         }

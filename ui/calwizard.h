@@ -121,6 +121,7 @@ private:
 
     bool m_scope = false;
     QString m_model;
+    bool m_oneCh = false; // ZT702S: CH1 alone
     DeviceState m_state;
     bool m_stateKnown = false;
     double m_tscal = 0; // last frame's s/div

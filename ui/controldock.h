@@ -32,6 +32,7 @@ public slots:
     void setCollapsed(bool collapsed);
     void setCursorReadout(int mode, double tA, double tB, double vA, double vB, int ch);
     void relabelChannels(); // theme::setChannelsSwapped: names, colors and card order
+    void setChannels(int n); // SYST:CAP? CHAN=: with one input (ZT702S) the CH2 controls are hidden
 
 signals:
     void channelValue(int ch, int field, double value); // DeviceState::Field

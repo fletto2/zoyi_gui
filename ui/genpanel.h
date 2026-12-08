@@ -4,6 +4,8 @@
 
 class QComboBox;
 class QDoubleSpinBox;
+class QFormLayout;
+class QHBoxLayout;
 class QLabel;
 class QPushButton;
 class QSpinBox;
@@ -22,6 +24,8 @@ public:
     static constexpr int kTagLast = 49;
 
     void setActive(bool on);
+    // SYST:CAP? GEN=: PIN (ZT702S) is a square at a fixed logic level, without the DAC level rows.
+    void setGenerator(const QString &gen);
     void onReply(int tag, const QString &text);
 
 signals:
@@ -35,14 +39,18 @@ private:
 
     bool m_active = false;
     bool m_outOn = false;
+    bool m_pin = false;
+    QFormLayout *m_form = nullptr;
     QComboBox *m_shape = nullptr;
     QDoubleSpinBox *m_freq = nullptr;
     QDoubleSpinBox *m_duty = nullptr;
     QComboBox *m_prof = nullptr;
     QSpinBox *m_low = nullptr;
     QSpinBox *m_high = nullptr;
+    QHBoxLayout *m_codes = nullptr;
     QComboBox *m_drive = nullptr;
     QLabel *m_path = nullptr;
+    QLabel *m_pinLevel = nullptr;
     QComboBox *m_startup = nullptr;
     QPushButton *m_out = nullptr;
 };

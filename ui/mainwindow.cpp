@@ -82,7 +82,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     , m_verbose(verbose)
     , m_cliPort(ScpiClient::normalizeTarget(autoPort))
 {
-    setWindowTitle(tr("ZOYI ZT703S / ZT706S - zoyi_gui %1").arg(QLatin1String(ZOYI_GUI_VERSION)));
+    setWindowTitle(tr("ZOYI ZT702S / ZT703S / ZT706S - zoyi_gui %1").arg(QLatin1String(ZOYI_GUI_VERSION)));
     resize(1440, 900);
 
     // --- Toolbar --------------------------------------
@@ -551,7 +551,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         m_pump->setTriggerValue(DeviceState::TLev, v);
     });
     connect(m_pump, &FramePump::stateChanged, this, [this](const DeviceState &s) {
-        applySwap((s.tele.known & (1 << DeviceState::YSwap)) && s.tele.swap);
+        applySwap(m_channels > 1 && (s.tele.known & (1 << DeviceState::YSwap)) && s.tele.swap);
         m_view->setTrigger(s.trig.source, s.trig.level,
                            s.trig.known & (1 << DeviceState::TLev));
         setStatusTele(s.tele.srat, s.tele.mdep, s.tele.coreHz, s.tele.known);
@@ -1370,6 +1370,7 @@ void MainWindow::onClosed()
     m_horiz->setOnline(false);
     m_meas->setOnline(false);
     applySwap(false);
+    applyBoard(2, QString());
     m_view->resetPan();
     m_view->setTrigger(1, 0.0, false);
     m_statLed->setText(QStringLiteral("<span style=\"color:#64748b\">&#9679;</span>"));
@@ -1386,6 +1387,18 @@ void MainWindow::applySwap(bool on)
     m_controls->relabelChannels();
     m_meas->relabel();
     m_view->channelsRelabeled(); // the strip follows through its own poll
+}
+
+// One input (ZT702S): CH1 alone, no X-Y or swap; its generator is a logic-level square.
+void MainWindow::applyBoard(int channels, const QString &gen)
+{
+    m_channels = channels;
+    if (channels < 2)
+        applySwap(false);
+    m_controls->setChannels(channels);
+    m_meas->setChannels(channels);
+    m_view->setXyAllowed(channels > 1);
+    m_gen->setGenerator(gen);
 }
 
 void MainWindow::setStatusTele(double srat, int mdep, double coreHz, int known)
@@ -1405,7 +1418,8 @@ void MainWindow::setStatusTele(double srat, int mdep, double coreHz, int known)
         acq << fmt::seconds(1.0 / srat) + tr("/pt");
     m_statAcq->setText(acq.join(QStringLiteral(", ")));
     if (known & (1 << DeviceState::YPerf)) {
-        const bool ok = std::abs(coreHz - 200e6) <= 0.5;
+        // The ZT702S's AT32 runs at 240 MHz; the ZT703S/ZT706S need their 200 MHz profile.
+        const bool ok = std::abs(coreHz - (m_capsModel == QLatin1String("ZT702S") ? 240e6 : 200e6)) <= 0.5;
         m_statCore->setText(QStringLiteral("core <b style=\"color:%1\">%2 MHz</b>")
                                 .arg(ok ? QStringLiteral("#e2e8f0") : QStringLiteral("#f87171"))
                                 .arg(coreHz / 1e6, 0, 'f', 0));
@@ -1594,9 +1608,11 @@ void MainWindow::onPumpReply(int tag, const QString &text, const QByteArray &raw
 
 void MainWindow::onCaps(const DeviceCaps &caps)
 {
+    if (caps.cap)
+        applyBoard(caps.channels, caps.gen);
     m_analysis->setAvailable(caps.spec, caps.bode, caps.bodeCtl);
     const auto has = [&caps](const char *kind) { return caps.data.contains(QLatin1String(kind)); };
-    m_menus->setAvailable(has("CONT"), has("MENU"), has("LOOKS"));
+    m_menus->setAvailable(has("CONT"), has("MENU"), has("LOOKS"), m_channels);
     m_menusAct->setEnabled(has("CONT"));
     updateMenus();
     m_analysisAct->setEnabled(caps.spec || caps.bode);

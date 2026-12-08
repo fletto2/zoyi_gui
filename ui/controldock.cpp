@@ -203,6 +203,20 @@ void ControlDock::relabelChannels()
     refreshTrig();
 }
 
+void ControlDock::setChannels(int n)
+{
+    const bool two = n > 1;
+    m_card[1].frame->setVisible(two);
+    m_sumCh[1].frame->setVisible(two);
+    m_trig.src[1]->setVisible(two);
+    m_curCh->setVisible(two);
+    if (!two && m_curChIdx) {
+        m_curChIdx = 0;
+        m_curCh->setText(theme::channelName(0));
+        emit cursorChannelChanged(0);
+    }
+}
+
 QWidget *ControlDock::buildSummaryBox()
 {
     auto *box = new QWidget(this);

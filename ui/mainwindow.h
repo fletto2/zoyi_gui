@@ -94,6 +94,7 @@ private:
     class CalWizard *m_cal = nullptr; // scope calibration guide
     bool m_calWaited = false;         // quit waited once for its restore
     QString m_capsModel;               // SYST:CAP? MODEL= of this link
+    int m_channels = 2;                // SYST:CAP? CHAN= (1 on the ZT702S)
     class QAction *m_autoReAct = nullptr;
     class QAction *m_parAct = nullptr; // SYST:PAR ON: mode changes keep the link (OpenOSC 0.22.10+)
     class QAction *m_allPortsAct = nullptr; // list every serial port, not only ZOYI meters
@@ -160,6 +161,7 @@ private:
     QLabel *m_statCore = nullptr;
     void setStatusTele(double srat, int mdep, double coreHz, int known);
     void applySwap(bool on); // the meter's Swap CH1/CH2 (DISP:SWAP?)
+    void applyBoard(int channels, const QString &gen); // SYST:CAP? CHAN= and GEN=
     QPlainTextEdit *m_console = nullptr;
     QLineEdit *m_input = nullptr;
     WaveView *m_view = nullptr;

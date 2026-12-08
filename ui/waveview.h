@@ -92,6 +92,7 @@ public:
     void setCursorMode(int mode);
     void setCursorChannel(int ch);
     void channelsRelabeled() { m_liveDirty = true; update(); } // theme::setChannelsSwapped
+    void setXyAllowed(bool on) { m_xyAllowed = on; m_liveDirty = true; update(); } // false with one input (ZT702S)
     void resetPan() { m_runShift = 0.0; m_devLock = false; m_liveDirty = true; } // keep in sync with FramePump::start()
     int cursorMode() const { return m_curMode; }
 
@@ -174,6 +175,7 @@ private:
     bool m_infinite = false;  // infinite persistence: ghosts never decay
     int m_avgN = 1;           // PC-side running average over n frames (1 = off)
     bool m_xy = false;        // XY: CH1 on X, CH2 on Y
+    bool m_xyAllowed = true;  // the meter has CH2
     QVector<float> m_avgAcc[2]; // average accumulator per channel
     double m_avgKey[2][3] = {}; // per channel: xinc, xorig, scal of the accumulator
     void averageFrame(WaveFrame &f);
