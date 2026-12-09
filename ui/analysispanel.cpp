@@ -377,6 +377,11 @@ AnalysisPanel::AnalysisPanel(QWidget *parent)
     m_bodeInfo->setText(tr("Not connected"));
 }
 
+void AnalysisPanel::setBodeReason(const QString &why)
+{
+    m_tabs->setTabToolTip(1, why);
+}
+
 void AnalysisPanel::setAvailable(bool spec, bool bode, bool control)
 {
     const bool wasControl = m_control;

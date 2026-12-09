@@ -2,6 +2,8 @@
 #include "fontdata.h"
 
 #include <QByteArray>
+#include <QComboBox>
+#include <QStandardItemModel>
 #include <QFontDatabase>
 #include <QStringList>
 
@@ -547,6 +549,15 @@ QString channelName(int c)
 int physicalChannel(int d)
 {
     return g_swapped ? 1 - qBound(0, d, 1) : qBound(0, d, 1);
+}
+
+void setItemUsable(QComboBox *box, int index, bool usable, const QString &why)
+{
+    auto *model = qobject_cast<QStandardItemModel *>(box->model());
+    if (QStandardItem *item = model ? model->item(index) : nullptr) {
+        item->setEnabled(usable);
+        item->setToolTip(usable ? QString() : why);
+    }
 }
 
 } // namespace theme

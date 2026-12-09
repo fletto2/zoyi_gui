@@ -62,6 +62,7 @@ public:
     static constexpr int kSetupLast = 229;
 
     void setAvailable(bool spec, bool bode, bool control = false); // from SYST:CAP?
+    void setBodeReason(const QString &why); // a meter that cannot sweep (ZT702S): the Bode tab's tooltip
     void setActive(bool on);                 // connected, scope mode, dock shown
     void reset();                            // link closed: no data, old replies dropped
     void onReply(int tag, const QString &text, const QByteArray &raw);

@@ -1413,7 +1413,7 @@ void MainWindow::applySwap(bool on)
     m_decoder->channelsRelabeled(); // CH1 and CH2 are the other inputs now
 }
 
-// One input (ZT702S): CH1 alone, no X-Y or swap; its generator is a logic-level square.
+// One input (ZT702S): CH1 alone, no swap; CH2, X-Y, Bode and the other shapes greyed out with the reason.
 void MainWindow::applyBoard(int channels, const QString &gen)
 {
     m_channels = channels;
@@ -1423,6 +1423,8 @@ void MainWindow::applyBoard(int channels, const QString &gen)
     m_meas->setChannels(channels);
     m_view->setXyAllowed(channels > 1);
     m_gen->setGenerator(gen);
+    m_decoder->setChannels(channels);
+    m_analysis->setBodeReason(channels < 2 ? tr("Bode needs a sine generator and CH2: the ZT702S has neither") : QString());
 }
 
 void MainWindow::setStatusTele(double srat, int mdep, double coreHz, int known)

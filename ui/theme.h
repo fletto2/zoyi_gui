@@ -4,6 +4,8 @@
 #include <QFont>
 #include <QString>
 
+class QComboBox;
+
 // Global look: one QSS theme from a small set of colour tokens. Fonts use
 // family stacks with installed-family detection.
 namespace theme {
@@ -24,5 +26,8 @@ QColor warnColor();          // partial / ambiguous / note marks
 int channelNumber(int c);    // 1 or 2 as on the meter's screen
 QString channelName(int c);  // "CH1" / "CH2"
 int physicalChannel(int d);  // display position 0/1 -> physical input
+
+// A combo box item the meter cannot use: greyed out, with the reason as its tooltip (empty: usable again).
+void setItemUsable(QComboBox *box, int index, bool usable, const QString &why = QString());
 
 } // namespace theme

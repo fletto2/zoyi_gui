@@ -57,8 +57,9 @@ trigger point.
 - A ZOYI ZT703S or ZT706S with OpenOSC firmware, version 0.21.9 or later
   (the first release with the desktop SCPI extensions above).
 - Or a ZOYI ZT702S (also sold as XE-702S) with the OpenOSC ZT702S port, 0.23.19-702s or later.
-  It has one input, so the app shows CH1 only (no CH2 controls, XY mode or Bode), and its
-  generator is a square wave at a fixed logic level: frequency and duty only.
+  It has one input and a square-wave generator at a fixed logic level. The app keeps one layout
+  for every model: what the ZT702S lacks (the CH2 controls, XY, Bode, the other generator shapes,
+  two-line decoders) stays on screen greyed out, and its tooltip says why.
 - USB data needs the meter's high-speed clock profile. If the app connects but
   sees no data, check the clock setting on the meter.
 
