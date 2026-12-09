@@ -12,6 +12,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -232,9 +233,17 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
 {
     static_assert(ProtoCount == sizeof kDefaults / sizeof kDefaults[0], "kDefaults follows Proto");
     static_assert(ProtoCount == sizeof kProtoNames / sizeof kProtoNames[0], "kProtoNames follows Proto");
-    auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
+    // Settings in a column on the left, the table beside it: stacked, the
+    // settings alone filled a bottom dock and the table had no room.
+    auto *outer = new QHBoxLayout(this);
+    outer->setContentsMargins(6, 6, 6, 6);
+    outer->setSpacing(8);
+    auto *side = new QWidget;
+    auto *root = new QVBoxLayout(side);
+    root->setContentsMargins(0, 0, 4, 0);
     root->setSpacing(6);
+    auto *right = new QVBoxLayout;
+    right->setSpacing(6);
 
     auto *top = new QFormLayout;
     top->setLabelAlignment(Qt::AlignRight);
@@ -277,8 +286,8 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
 
     auto *capture = new QHBoxLayout;
     m_depth = new QComboBox;
-    m_depth->setToolTip(tr("Record points per channel (ACQ:MDEP). Deeper records hold more events; "
-                           "two channels share 512K points"));
+    m_depth->setToolTip(tr("Record points per channel (ACQ:MDEP). Deeper records hold more events. "
+                           "One channel: 64K to 512K; two channels: 32K to 256K each"));
     for (int n : {32768, 65536, 131072, 262144, 524288})
         m_depth->addItem(pointsText(n), n);
     capture->addWidget(new QLabel(tr("Record")));
@@ -293,12 +302,13 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
 
     m_status = new QLabel(tr("Stop or Single the scope to decode its whole record."));
     m_status->setWordWrap(true);
-    root->addWidget(m_status);
+    right->addWidget(m_status);
     m_notes = new QLabel;
     m_notes->setWordWrap(true);
     m_notes->setStyleSheet(QStringLiteral("color: %1;").arg(theme::warnColor().name()));
     m_notes->hide();
-    root->addWidget(m_notes);
+    right->addWidget(m_notes);
+    root->addStretch(1);
 
     auto *find = new QHBoxLayout;
     m_search = new QLineEdit;
@@ -311,7 +321,7 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
     find->addWidget(m_search, 1);
     find->addWidget(m_errorsOnly);
     find->addWidget(m_export);
-    root->addLayout(find);
+    right->addLayout(find);
 
     m_model = new DecodeModel(this);
     m_table = new QTableView;
@@ -324,7 +334,15 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
     m_table->horizontalHeader()->setStretchLastSection(false);
     m_table->horizontalHeader()->setSectionResizeMode(DecodeModel::CData, QHeaderView::Stretch);
     m_table->setFont(QFont(theme::monoFamily(), 10));
-    root->addWidget(m_table, 1);
+    right->addWidget(m_table, 1);
+    auto *scroll = new QScrollArea;
+    scroll->setWidget(side);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setFixedWidth(420);
+    outer->addWidget(scroll);
+    outer->addLayout(right, 1);
 
     connect(m_proto, qOverload<int>(&QComboBox::currentIndexChanged), this, &DecoderPanel::protocolChanged);
     connect(m_decode, &QPushButton::clicked, this, &DecoderPanel::decodeNow);
@@ -337,6 +355,13 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
     connect(m_searchTimer, &QTimer::timeout, this, &DecoderPanel::applyFilter);
     connect(m_search, &QLineEdit::textChanged, m_searchTimer, qOverload<>(&QTimer::start));
     connect(m_errorsOnly, &QCheckBox::toggled, this, &DecoderPanel::applyFilter);
+    m_depthTimer = new QTimer(this);
+    m_depthTimer->setSingleShot(true);
+    m_depthTimer->setInterval(3000);
+    connect(m_depthTimer, &QTimer::timeout, this, [this] {
+        m_depthWant = 0;
+        updateDepth();
+    });
     m_optionTimer = new QTimer(this);
     m_optionTimer->setSingleShot(true);
     m_optionTimer->setInterval(250);
@@ -366,7 +391,10 @@ DecoderPanel::DecoderPanel(QWidget *parent) : QWidget(parent)
             [this](const QModelIndex &row) { showRow(row); });
     connect(m_table, &QTableView::clicked, this, &DecoderPanel::showRow);
     connect(m_depth, qOverload<int>(&QComboBox::activated), this, [this](int i) {
-        emit wantSet(QStringLiteral("ACQ:MDEP %1").arg(m_depth->itemData(i).toInt()));
+        // Shown until the meter's ACQ:MDEP? agrees or the wait runs out: then the box shows the meter's depth.
+        m_depthWant = m_depth->itemData(i).toInt();
+        m_depthTimer->start();
+        emit wantSet(QStringLiteral("ACQ:MDEP %1").arg(m_depthWant));
     });
     protocolChanged();
     updateDepth();
@@ -671,6 +699,19 @@ void DecoderPanel::clearResult()
     emit decoded(nullptr, 0);
 }
 
+// The same samples at the same times: a decode of one is the decode of the other.
+static bool sameCapture(const WaveFrame &a, const WaveFrame &b)
+{
+    for (int c = 0; c < 2; ++c) {
+        const ChannelFrame &x = a.ch[c], &y = b.ch[c];
+        if (x.valid != y.valid)
+            return false;
+        if (x.valid && (x.stride != y.stride || x.xinc != y.xinc || x.xorig != y.xorig || x.v != y.v))
+            return false;
+    }
+    return true;
+}
+
 void DecoderPanel::setRecord(const WaveFrame &rec)
 {
     if (rec.running) {
@@ -687,8 +728,13 @@ void DecoderPanel::setRecord(const WaveFrame &rec)
     }
     if (!rec.full)
         return;
+    // The pump fetches the held record again after a setting changes (V/div, offset, trigger
+    // level): the same capture, so its result and its place in the table stay.
+    const bool same = m_haveRec && sameCapture(m_rec, rec);
     m_rec = rec;
     m_haveRec = true;
+    if (same)
+        return;
     QString why;
     if (!usableRecord(&why)) {
         clearResult(); // the last result is of another record
@@ -720,14 +766,22 @@ void DecoderPanel::reset()
 void DecoderPanel::updateDepth()
 {
     const int both = (m_state.ch[0].disp ? 1 : 0) + (m_state.ch[1].disp ? 1 : 0);
-    const int max = both >= 2 ? 262144 : 524288;
+    // The meter's budget is 64K to 512K points shared by the channels that are on: it
+    // refuses more (-222) and rounds less up.
+    const int min = both >= 2 ? 32768 : 65536, max = both >= 2 ? 262144 : 524288;
     for (int i = 0; i < m_depth->count(); ++i) {
-        // Disable what the meter would refuse with both channels on (-222).
         auto *model = qobject_cast<QStandardItemModel *>(m_depth->model());
+        const int n = m_depth->itemData(i).toInt();
         if (model)
-            model->item(i)->setEnabled(m_depth->itemData(i).toInt() <= max);
+            model->item(i)->setEnabled(n >= min && n <= max);
     }
     const int mdep = m_state.tele.mdep;
+    if (m_depthWant) {
+        if (mdep != m_depthWant)
+            return; // the read-back of the depth just picked is still due
+        m_depthWant = 0;
+        m_depthTimer->stop();
+    }
     const int at = m_depth->findData(mdep);
     if (at >= 0)
         m_depth->setCurrentIndex(at);
@@ -990,7 +1044,9 @@ void DecoderPanel::applyFilter()
 
 void DecoderPanel::exportCsv()
 {
-    const dec::Result *r = m_model->result();
+    // Held here: the dialog runs an event loop, and a new record or a closed link drops the panel's.
+    const std::shared_ptr<const dec::Result> held = m_result;
+    const dec::Result *r = held.get();
     if (!r)
         return;
     const QString path = QFileDialog::getSaveFileName(this, tr("Export decoded events"),

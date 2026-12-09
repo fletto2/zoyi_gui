@@ -449,7 +449,9 @@ TEST(i2c_write_then_read)
         CHECK_EQ(r.events[5].value, 0x50);
         CHECK(r.events[5].aux);
         CHECK_EQ(r.events[6].value, 0x5A);
-        CHECK_EQ(r.events[6].flags, Nack);
+        CHECK_EQ(r.events[6].flags, EndNack); // the master ends its read: not an error
+        CHECK(!(r.events[6].flags & ErrorFlags));
+        CHECK(r.textOf(r.events[6]).data.find("NACK") != std::string::npos);
         for (size_t i = 1; i < 8; ++i)
             CHECK(r.events[i].start >= r.events[i - 1].start);
         CHECK(r.events[2].end > r.events[2].start);

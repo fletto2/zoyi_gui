@@ -34,6 +34,7 @@ void decodeI2c(const Line &scl, const Line &sda, double dt, Result &out)
     bool sclHigh = scl.initial, sdaHigh = sda.initial;
     bool active = false;      // inside a transfer (after START, before STOP)
     bool expectAddress = false;
+    bool reading = false;     // the transfer's address had its R/W bit set
     int bit = 0;              // bits of the current byte read so far (0..9)
     uint32_t value = 0;
     int64_t byteStart = 0;
@@ -140,18 +141,22 @@ void decodeI2c(const Line &scl, const Line &sda, double dt, Result &out)
         e.start = byteStart;
         e.end = samples; // until the next SCL fall
         e.flags = byteFlags;
-        if (sdaHigh)
-            e.flags |= Nack;
         if (expectAddress) {
             e.kind = i2c::Address;
             e.value = value >> 1;
             e.aux = value & 1;
             e.bits = 7;
             expectAddress = false;
+            reading = e.aux;
+            if (sdaHigh)
+                e.flags |= Nack;
         } else {
             e.kind = i2c::Data;
             e.value = value;
             e.bits = 8;
+            // In a read the master acknowledges, and its NACK ends the read: no error.
+            if (sdaHigh)
+                e.flags |= reading ? EndNack : Nack;
         }
         out.events.push_back(e);
         pending = int(out.events.size() - 1);
@@ -203,7 +208,7 @@ Text i2cText(const Result &, const Event &e)
                                (e.flags & Nack ? " NACK" : " ACK"), label};
     default:
         std::snprintf(label, sizeof label, "%02X", unsigned(e.value));
-        return {"Data", hex(e.value, e.bits) + (e.flags & Nack ? " NACK" : " ACK"), label};
+        return {"Data", hex(e.value, e.bits) + (e.flags & (Nack | EndNack) ? " NACK" : " ACK"), label};
     }
 }
 

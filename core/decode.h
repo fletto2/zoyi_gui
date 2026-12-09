@@ -69,6 +69,7 @@ enum Flag : uint16_t {
     NoResponse = 1 << 9,   // no answer where one was due (1-Wire presence, MDIO turnaround)
     Note = 1 << 10,        // worth a look, not an error (I2C general call, an exception response)
     NotChecked = 1 << 11,  // the check could not be done (the frame is cut)
+    EndNack = 1 << 12,     // I2C: the master's NACK after a byte it read: the normal end of a read
 };
 constexpr uint16_t ErrorFlags = ParityError | FramingError | Nack | Glitch | CheckError | StuffError |
                                 TimingError | NoResponse;

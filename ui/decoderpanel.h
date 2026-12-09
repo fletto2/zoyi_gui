@@ -97,7 +97,8 @@ private:
     std::shared_ptr<dec::Result> m_result; // of m_rec, or null
     int m_resultCh = 0;                    // the input of its first line (the strip's colour)
     bool m_quietSelect = false;            // the selection is being restored: no zoom
-    QTimer *m_optionTimer = nullptr, *m_searchTimer = nullptr;
+    QTimer *m_optionTimer = nullptr, *m_searchTimer = nullptr, *m_depthTimer = nullptr;
+    int m_depthWant = 0; // ACQ:MDEP sent from the box, its read-back still due
 
     QComboBox *m_proto = nullptr;
     QStackedWidget *m_pages = nullptr;

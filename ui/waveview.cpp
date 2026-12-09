@@ -1917,7 +1917,7 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
     const double t0 = m_center - m_span / 2.0, t1 = t0 + m_span;
     const double pxPerS = double(g.w) / m_span;
     const int laneH = 18;
-    const double y = g.y + g.h - laneH - 2;
+    const double laneY = g.y + g.h - laneH - 2, y = laneY;
     // Events are in start order: from the first that can still be in view.
     const auto &ev = r.events;
     const double from = t0 - m_decodeMaxLen;
@@ -1930,7 +1930,10 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
     const QFontMetrics fm(f);
     const QColor base = theme::channelColor(m_decodeCh);
     int drawn = 0;
-    double lastRight = -1e9;
+    // An event that spans the ones after it (a DMX packet over its slots) goes in a lane
+    // of its own above the flags, so neither hides the other.
+    const double ySpan = y - laneH - 16;
+    double lastRightOf[2] = {-1e9, -1e9};
     // Marks: events with no value that are too short to box at any useful
     // zoom (an I2C START or STOP is one sample). Once the usual event is wide
     // enough to carry its label, a mark gets a small flag above the lane.
@@ -1951,6 +1954,10 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
                            : (e.flags & (dec::Partial | dec::Ambiguous)) ? theme::warnColor()
                                                                         : base;
         const double w = qMax(1.0, x1 - x0);
+        const bool spans = i + 1 < ev.size() && ev[i + 1].start >= e.start && ev[i + 1].start < e.end
+                           && ev[i + 1].end <= e.end && ev[i + 1].end - ev[i + 1].start < e.end - e.start;
+        double &lastRight = lastRightOf[spans];
+        const double y = spans ? ySpan : laneY;
         if (w < 3.0) {
             // Too many to box: a tick, and at most one per pixel.
             if (x0 - lastRight < 1.0)
@@ -1995,7 +2002,7 @@ void WaveView::drawDecode(QPainter &p, const Grid &g)
         const double x0 = g.x + (m_decodeMark0 - t0) * pxPerS, x1 = g.x + (m_decodeMark1 - t0) * pxPerS;
         QColor hl = base;
         hl.setAlpha(36);
-        p.fillRect(QRectF(x0, g.y, qMax(2.0, x1 - x0), g.h - laneH - flagH - 6), hl);
+        p.fillRect(QRectF(x0, g.y, qMax(2.0, x1 - x0), g.h - 2 * laneH - flagH - 8), hl);
     }
     p.restore();
 }
