@@ -644,7 +644,7 @@ void DecoderPanel::protocolChanged()
         if (!on)
             continue;
         row.name->setText(QString::fromLatin1(d.line[i].name));
-        row.source->setCurrentIndex(d.line[i].source);
+        row.source->setCurrentIndex(m_channels < 2 ? SCh1 : d.line[i].source); // one input: CH1 (a receiver's output)
         row.autoThr->setChecked(d.line[i].autoThr);
         row.thr->setValue(d.line[i].thr);
         row.thr->setEnabled(!d.line[i].autoThr);
@@ -674,6 +674,25 @@ void DecoderPanel::optionsChanged()
         clearResult();
         updateStatus(tr("Options changed: press Decode."));
     }
+}
+
+void DecoderPanel::setChannels(int n)
+{
+    if (n == m_channels)
+        return;
+    m_channels = n;
+    const bool two = n > 1;
+    const QString why = tr("The ZT702S has one input");
+    for (int p = 0; p < ProtoCount; ++p)
+        theme::setItemUsable(m_proto, p, two || kDefaults[p].lines < 2, why);
+    for (auto &row : m_lines) {
+        theme::setItemUsable(row.source, SCh2, two, why);
+        theme::setItemUsable(row.source, SDiff, two, why);
+    }
+    if (!two && kDefaults[m_proto->currentIndex()].lines > 1)
+        m_proto->setCurrentIndex(PUart); // protocolChanged() follows
+    else
+        protocolChanged(); // the sources again, CH1 alone with one input
 }
 
 void DecoderPanel::channelsRelabeled()

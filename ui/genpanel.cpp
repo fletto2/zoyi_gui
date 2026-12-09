@@ -1,4 +1,5 @@
 #include "genpanel.h"
+#include "theme.h"
 
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -161,7 +162,9 @@ void GenPanel::setActive(bool on)
 void GenPanel::setGenerator(const QString &gen)
 {
     m_pin = gen == QLatin1String("PIN");
-    m_shape->setEnabled(!m_pin);
+    for (int i = 0; i < m_shape->count(); ++i)
+        theme::setItemUsable(m_shape, i, !m_pin || QLatin1String(kShapes[i]) == QLatin1String("SQU"),
+                             tr("The ZT702S generator plays a square only"));
     m_freq->setRange(m_pin ? 0.1 : 0.001, m_pin ? 5e6 : 10e6);
     // Widget by widget: QFormLayout::setRowVisible needs Qt 6.4 (the Windows 7 build is Qt 5.15).
     const QList<QWidget *> dac = {m_prof, m_low, m_high, m_drive, m_path,

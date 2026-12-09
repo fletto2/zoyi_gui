@@ -32,7 +32,7 @@ public slots:
     void setCollapsed(bool collapsed);
     void setCursorReadout(int mode, double tA, double tB, double vA, double vB, int ch);
     void relabelChannels(); // theme::setChannelsSwapped: names, colors and card order
-    void setChannels(int n); // SYST:CAP? CHAN=: with one input (ZT702S) the CH2 controls are hidden
+    void setChannels(int n); // SYST:CAP? CHAN=: with one input (ZT702S) the CH2 controls are greyed out
 
 signals:
     void channelValue(int ch, int field, double value); // DeviceState::Field
@@ -66,6 +66,7 @@ private:
     QPushButton *m_curTime = nullptr;
     QPushButton *m_curLevel = nullptr;
     QPushButton *m_curCh = nullptr;
+    bool m_oneInput = false; // ZT702S: CH2 greyed out
     int m_curChIdx = 0; // physical input the level cursors read
     QLabel *m_curReadout = nullptr;
     bool m_online = false;

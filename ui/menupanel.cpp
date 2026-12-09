@@ -1,4 +1,5 @@
 #include "menupanel.h"
+#include "theme.h"
 #include "wheelguard.h"
 
 #include <QComboBox>
@@ -128,12 +129,15 @@ void MenuPanel::setAvailable(bool cont, bool menu, bool looks, int channels)
         m_pick->clear();
         for (int i = 0; i < m_menus.size(); ++i) {
             const int n = m_menus[i].needs;
-            if (channels < 2 && m_menus[i].prefix == QLatin1String("CHAN2:CONT"))
+            if (!((n == 0 && cont) || (n == 1 && menu) || (n == 2 && looks)))
                 continue;
-            if ((n == 0 && cont) || (n == 1 && menu) || (n == 2 && looks))
-                m_pick->addItem(m_menus[i].title, i);
+            m_pick->addItem(m_menus[i].title, i);
+            if (channels < 2 && m_menus[i].prefix == QLatin1String("CHAN2:CONT"))
+                theme::setItemUsable(m_pick, m_pick->count() - 1, false, tr("The ZT702S has one input"));
         }
-        const int at = m_pick->findData(keep);
+        int at = m_pick->findData(keep);
+        if (at >= 0 && channels < 2 && m_menus[keep].prefix == QLatin1String("CHAN2:CONT"))
+            at = -1;
         m_pick->setCurrentIndex(at >= 0 ? at : 0);
     }
     m_shown = m_pick->count() ? m_pick->currentData().toInt() : -1;

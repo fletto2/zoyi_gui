@@ -1,4 +1,5 @@
 #include "calwizard.h"
+#include "theme.h"
 
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -289,8 +290,9 @@ void CalWizard::setLink(bool scope, const QString &model)
     if (!is703)
         m_doIntl->setChecked(false);
     m_oneCh = m_model == QLatin1String("ZT702S");
-    m_doMatch->setEnabled(!m_oneCh);
-    m_gainCh->setEnabled(!m_oneCh);
+    m_doMatch->parentWidget()->setEnabled(!m_oneCh);
+    m_doMatch->parentWidget()->setToolTip(m_oneCh ? tr("The ZT702S has one input") : QString());
+    theme::setItemUsable(m_gainCh, 1, !m_oneCh, tr("The ZT702S has one input"));
     if (m_oneCh) {
         m_doMatch->setChecked(false);
         m_gainCh->setCurrentIndex(0);

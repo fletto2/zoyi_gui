@@ -63,7 +63,7 @@ private:
 
     QVector<Menu> m_menus;
     bool m_cont = false, m_menu = false, m_looks = false, m_active = false;
-    int m_channels = 2; // no Channel 2 menu with one input (ZT702S)
+    int m_channels = 2; // one input (ZT702S): the Channel 2 menu greyed out
     int m_shown = -1;     // index into m_menus
     unsigned m_epoch = 0; // bumped on every rebuild: replies of an earlier menu are dropped
     QVector<Row> m_rows;

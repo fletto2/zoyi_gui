@@ -183,7 +183,9 @@ WaveView::WaveView(QWidget *parent)
         fade->setChecked(m_persist);
         inf->setChecked(m_infinite);
         xy->setChecked(m_xy);
-        xy->setVisible(m_xyAllowed);
+        xy->setEnabled(m_xyAllowed);
+        if (!m_xyAllowed)
+            xy->setText(tr("XY: the ZT702S has one input"));
         auto *grp = new QActionGroup(&m);
         grp->addAction(sinc);
         grp->addAction(line);

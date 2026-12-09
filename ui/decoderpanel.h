@@ -49,6 +49,7 @@ public:
     void setState(const DeviceState &s);  // FramePump::stateChanged (record depth, channels)
     void reset();                         // link closed
     void channelsRelabeled();             // theme::setChannelsSwapped: CH1 and CH2 changed inputs
+    void setChannels(int n);              // SYST:CAP? CHAN=: one input (ZT702S) greys out CH2 and the two-line protocols
 
 signals:
     void wantSet(const QString &cmd);                       // FramePump::sendCommand
@@ -65,6 +66,7 @@ private:
         ProtoCount
     };
     enum Source { SCh1, SCh2, SDiff };
+    int m_channels = 2;
     struct LineRow {
         QLabel *name = nullptr;
         QComboBox *source = nullptr;

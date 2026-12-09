@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QEvent>
 #include <QFrame>
+#include <QGraphicsOpacityEffect>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
@@ -205,16 +206,32 @@ void ControlDock::relabelChannels()
 
 void ControlDock::setChannels(int n)
 {
-    const bool two = n > 1;
-    m_card[1].frame->setVisible(two);
-    m_sumCh[1].frame->setVisible(two);
-    m_trig.src[1]->setVisible(two);
-    m_curCh->setVisible(two);
-    if (!two && m_curChIdx) {
+    m_oneInput = n < 2;
+    // CH2's controls stay where they are, greyed out, and their tooltips say why.
+    for (QWidget *w : {static_cast<QWidget *>(m_card[1].frame), static_cast<QWidget *>(m_sumCh[1].frame)}) {
+        w->setEnabled(!m_oneInput);
+        // The theme greys only some disabled widgets: the whole card faded, as one.
+        if (!m_oneInput) {
+            w->setGraphicsEffect(nullptr);
+        } else if (!w->graphicsEffect()) {
+            auto *fade = new QGraphicsOpacityEffect(w);
+            fade->setOpacity(0.4);
+            w->setGraphicsEffect(fade);
+        }
+    }
+    m_curCh->setEnabled(!m_oneInput);
+    if (m_oneInput && m_curChIdx) {
         m_curChIdx = 0;
-        m_curCh->setText(theme::channelName(0));
         emit cursorChannelChanged(0);
     }
+    relabelChannels(); // the usual tooltips back, then the reason over CH2's
+    const QString why = m_oneInput ? tr("The ZT702S has one input") : QString();
+    m_card[1].frame->setToolTip(why);
+    m_sumCh[1].frame->setToolTip(why);
+    m_curCh->setToolTip(m_oneInput ? why : tr("Channel the level cursors read"));
+    if (m_oneInput)
+        for (const auto &t : m_chTips[1])
+            t.first->setToolTip(why);
 }
 
 QWidget *ControlDock::buildSummaryBox()
@@ -644,7 +661,7 @@ void ControlDock::refreshTrig()
         // The meter refuses (-221) a source that is not displayed.
         const ChannelState &cs = m_state.ch[i];
         const bool on = (cs.known & (1 << DeviceState::Disp)) && cs.disp;
-        k.src[i]->setEnabled(m_online && on);
+        k.src[i]->setEnabled(m_online && on && !(i == 1 && m_oneInput));
     }
     const bool slopKnown = t.known & (1 << DeviceState::TSlop);
     setSegChecked(k.rise, slopKnown && t.rising);
