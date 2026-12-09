@@ -47,6 +47,7 @@ QPalette darkPalette()
 
     p.setColor(QPalette::Window,          bg);
     p.setColor(QPalette::WindowText,      fg);
+    p.setColor(QPalette::Disabled, QPalette::WindowText, dim);
     p.setColor(QPalette::Base,            panel2);
     p.setColor(QPalette::AlternateBase,   panel);
     p.setColor(QPalette::Text,            fg);

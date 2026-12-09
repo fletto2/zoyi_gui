@@ -501,6 +501,9 @@ QMenu::item {
 QMenu::item:selected {
     background: #1b2c47;
 }
+QMenu::item:disabled {
+    color: #64748b;
+}
 QToolTip {
     background: #0d1726;
     border: 1px solid #243449;
@@ -557,6 +560,8 @@ void setItemUsable(QComboBox *box, int index, bool usable, const QString &why)
     if (QStandardItem *item = model ? model->item(index) : nullptr) {
         item->setEnabled(usable);
         item->setToolTip(usable ? QString() : why);
+        // the popup's stylesheet colour hides the disabled state
+        item->setData(usable ? QVariant() : QVariant(QColor(0x64, 0x74, 0x8b)), Qt::ForegroundRole);
     }
 }
 
