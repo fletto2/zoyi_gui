@@ -45,7 +45,8 @@ OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 # Headers containing Q_OBJECT.
 # core/x.h -> $(BUILD)/moc_core/x.cpp (mirrored under BUILD, keeps names unique).
 MOC_HEADERS := core/bletransport.h core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h ui/overview.h \
-               ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h
+               ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h \
+               ui/decoderpanel.h
 MOC_OBJS    := $(patsubst %.h,$(BUILD)/moc_%.o,$(MOC_HEADERS))
 
 vpath %.h core ui .
@@ -82,6 +83,28 @@ $(BUILD)/moc_%.o: $(BUILD)/moc_%.cpp
 	@mkdir -p $(dir $@)
 	MSYS2_ARG_CONV_EXCL=-MT $(CXX) $(CXXFLAGS) $(CXX_INCS) -MMD -MP -MT$@ -c $< -o $@
 
+# Unit tests of the protocol decoders: plain C++17, no Qt needed.
+DECODE_SRCS := $(wildcard core/decode*.cpp)
+TEST_SRCS   := $(wildcard tests/*.cpp)
+$(BUILD)/decode_test.exe: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test: $(BUILD)/decode_test.exe
+	$(BUILD)/decode_test.exe
+
+# The same tests with undefined behaviour trapped. MinGW g++ ships neither
+# the AddressSanitizer nor the UBSan runtime, so there is no report: the test
+# program stops at the fault (run it under gdb to see where). The Linux and
+# macOS Makefiles run the full AddressSanitizer + UBSan build.
+$(BUILD)/decode_test_asan.exe: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O1 -g -fsanitize=undefined -fsanitize-trap=undefined \
+	  -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test-asan: $(BUILD)/decode_test_asan.exe
+	$(BUILD)/decode_test_asan.exe
+
 clean:
 	rm -rf $(BUILD)
 
@@ -94,4 +117,4 @@ clean:
 # header it only includes can change its layout. Flag changes need make -B.
 -include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
 
-.PHONY: all clean
+.PHONY: all clean test test-asan

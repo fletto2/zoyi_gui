@@ -17,7 +17,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -45,7 +45,7 @@ jobs:
           mkdir -p dist
           cp build/win/zoyi_gui.exe README.md LICENSE dist/
           cd dist && zip ../zoyi_gui-windows.zip zoyi_gui.exe README.md LICENSE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zoyi_gui-windows
           path: zoyi_gui-windows.zip
@@ -61,7 +61,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: jurplel/install-qt-action@v4
         with:
           version: '5.15.2'
@@ -86,7 +86,7 @@ jobs:
           env -u QT_PLUGIN_PATH -u QT_ROOT_DIR -u Qt5_DIR -u QML2_IMPORT_PATH \
             PATH=/usr/bin:/c/Windows/system32:/c/Windows timeout 5 build/win7/zoyi_gui-win7/zoyi_gui-win7.exe
           test $? = 124
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zoyi_gui-windows7
           path: zoyi_gui-windows7.zip
@@ -98,7 +98,7 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # Official Qt, not Homebrew: Homebrew's frameworks need the macOS they
       # were built on (26 at the time), the official ones run on macOS 12+.
       - uses: jurplel/install-qt-action@v4
@@ -123,7 +123,7 @@ jobs:
           done
       - name: Package
         run: cp build/mac/ZoyiGUI.zip zoyi_gui-macos.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zoyi_gui-macos
           path: zoyi_gui-macos.zip
@@ -136,7 +136,7 @@ jobs:
     # 22.04 (glibc 2.35) so the AppImage also runs on older distributions.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0 libfuse2
       - uses: jurplel/install-qt-action@v4
@@ -168,7 +168,7 @@ jobs:
           env -u LD_LIBRARY_PATH -u QT_PLUGIN_PATH -u QT_ROOT_DIR -u QML2_IMPORT_PATH QT_DEBUG_PLUGINS=0 \
             xvfb-run -a timeout 5 ./zoyi_gui-linux-x86_64.AppImage --appimage-extract-and-run
           test $? = 124
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zoyi_gui-linux
           path: zoyi_gui-linux-x86_64.AppImage
@@ -181,7 +181,7 @@ jobs:
     # Native ARM64 Qt packages; Ubuntu 24.04 / glibc 2.39 is the baseline.
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -210,7 +210,7 @@ jobs:
           env -u LD_LIBRARY_PATH -u QT_PLUGIN_PATH -u QT_ROOT_DIR -u QML2_IMPORT_PATH QT_DEBUG_PLUGINS=0 \
             xvfb-run -a timeout 5 ./zoyi_gui-linux-aarch64.AppImage --appimage-extract-and-run || status=$?
           test "$status" = 124
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zoyi_gui-linux-aarch64
           path: zoyi_gui-linux-aarch64.AppImage
@@ -223,7 +223,7 @@ jobs:
     # Building from source against the distribution's Qt, as the README describes.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Qt
         run: sudo apt-get update && sudo apt-get install -y qt6-base-dev qt6-base-dev-tools libqt6serialport6-dev qt6-connectivity-dev
       - name: Build

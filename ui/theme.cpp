@@ -530,6 +530,10 @@ QColor channelColor(int c)
     return kColor[channelNumber(c) - 1];
 }
 
+QColor errorColor() { return QColor(0xf8, 0x71, 0x71); }
+
+QColor warnColor() { return QColor(0xfb, 0xbf, 0x24); }
+
 int channelNumber(int c)
 {
     return (g_swapped ? 1 - qBound(0, c, 1) : qBound(0, c, 1)) + 1;

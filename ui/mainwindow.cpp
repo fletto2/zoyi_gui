@@ -8,6 +8,7 @@
 #include "dmmpanel.h"
 #include "genpanel.h"
 #include "analysispanel.h"
+#include "decoderpanel.h"
 #include "menupanel.h"
 #include "calwizard.h"
 #include "measbar.h"
@@ -151,6 +152,9 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         m_analysisAct->setCheckable(true);
         m_analysisAct->setEnabled(false);
         m_analysisAct->setToolTip(tr("Spectrum and Bode sweep from the meter (OpenOSC with SYST:CAP?)"));
+        m_decoderAct = menu->addAction(tr("Protocol decoder"));
+        m_decoderAct->setCheckable(true);
+        m_decoderAct->setToolTip(tr("Decode UART, I2C, SPI and more from the whole record, on this computer"));
         m_menusAct = menu->addAction(tr("Meter menus"));
         m_menusAct->setCheckable(true);
         m_menusAct->setEnabled(false);
@@ -302,6 +306,22 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     connect(m_analysis, &AnalysisPanel::wantRequest, this, &MainWindow::wantLatestRequest);
     connect(m_analysis, &AnalysisPanel::wantSet, this, &MainWindow::wantSet);
     connect(m_analysisAct, &QAction::toggled, m_analysisDock, &QDockWidget::setVisible);
+    // --- Bottom dock: protocol decoder on the PC -------
+    m_decoder = new DecoderPanel(this);
+    m_decoderDock = new QDockWidget(tr("Protocol decoder"), this);
+    m_decoderDock->setObjectName(QStringLiteral("decoderDock"));
+    m_decoderDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea | Qt::BottomDockWidgetArea);
+    m_decoderDock->setWidget(m_decoder);
+    addDockWidget(Qt::BottomDockWidgetArea, m_decoderDock);
+    m_decoderDock->hide();
+    connect(m_decoder, &DecoderPanel::wantSet, this, &MainWindow::wantSet);
+    connect(m_decoder, &DecoderPanel::showSpan, m_view, &WaveView::showSpan);
+    connect(m_decoder, &DecoderPanel::decoded, m_view, &WaveView::setDecode);
+    connect(m_decoderAct, &QAction::toggled, m_decoderDock, &QDockWidget::setVisible);
+    connect(m_decoderDock, &QDockWidget::visibilityChanged, this, [this](bool) {
+        const QSignalBlocker b(m_decoderAct);
+        m_decoderAct->setChecked(m_decoderDock->isVisible());
+    });
     m_menus = new MenuPanel(this);
     m_menusDock = new QDockWidget(tr("Meter menus"), this);
     m_menusDock->setObjectName(QStringLiteral("menusDock"));
@@ -418,6 +438,8 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     // Frames and console notes cross back to the UI thread (queued).
     connect(m_pump, &FramePump::frame, m_view, &WaveView::setFrame);
     connect(m_pump, &FramePump::record, m_view, &WaveView::setRecord);
+    connect(m_pump, &FramePump::record, m_decoder, &DecoderPanel::setRecord);
+    connect(m_pump, &FramePump::stateChanged, m_decoder, &DecoderPanel::setState);
     connect(m_pump, &FramePump::frame, m_meas, &MeasBar::setFrame);
     connect(m_pump, &FramePump::measReady, m_meas, &MeasBar::setFirmwareMeas);
     connect(m_pump, &FramePump::status, this, &MainWindow::onAcqStatus);
@@ -1359,6 +1381,7 @@ void MainWindow::onClosed()
     updateModeTip();
     m_analysis->reset();
     m_analysisAct->setEnabled(false);
+    m_decoder->reset();
     m_menus->reset();
     m_menusAct->setEnabled(false);
     m_capsShown.clear();
@@ -1387,6 +1410,7 @@ void MainWindow::applySwap(bool on)
     m_controls->relabelChannels();
     m_meas->relabel();
     m_view->channelsRelabeled(); // the strip follows through its own poll
+    m_decoder->channelsRelabeled(); // CH1 and CH2 are the other inputs now
 }
 
 // One input (ZT702S): CH1 alone, no X-Y or swap; its generator is a logic-level square.
