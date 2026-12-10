@@ -1482,7 +1482,7 @@ void BleUartLink::Impl::connectInfo(BleUartLink *q, const QBluetoothDeviceInfo &
                                  emit q->dataReceived(val);
                          });
         QObject::connect(svc, &QLowEnergyService::characteristicWritten, q,
-                         [this, q](const QLowEnergyCharacteristic &ch, const QByteArray &val) {
+                         [q](const QLowEnergyCharacteristic &ch, const QByteArray &val) {
                              if (ch.uuid() == nusRxCharUuid())
                                  emit q->chunkWritten(val.size());
                          });
