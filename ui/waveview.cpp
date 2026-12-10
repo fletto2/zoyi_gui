@@ -148,6 +148,7 @@ WaveView::WaveView(QWidget *parent)
     m_infinite = s.value(QStringLiteral("trace/infinite"), false).toBool();
     m_avgN = qBound(1, s.value(QStringLiteral("trace/average"), 1).toInt(), 64);
     m_xy = s.value(QStringLiteral("trace/xy"), false).toBool();
+    m_samples = qBound(0, s.value(QStringLiteral("trace/samples"), 0).toInt(), 3);
     setContextMenuPolicy(Qt::CustomContextMenu);
     connect(this, &QWidget::customContextMenuRequested, this,
             [this](const QPoint &pos) {
@@ -170,6 +171,24 @@ WaveView::WaveView(QWidget *parent)
             agrp->addAction(a);
             avgActs << a;
         }
+        QMenu *smp = m.addMenu(tr("Samples"));
+        static const char *const kMeterNames[3] = {QT_TR_NOOP("Peak"), QT_TR_NOOP("HD mean"),
+                                                   QT_TR_NOOP("Auto (HD/Peak)")};
+        QList<QAction *> smpActs;
+        auto *sgrp = new QActionGroup(&m);
+        for (int i = 0; i < 4; ++i) {
+            const QString name = i == 0 ? (m_meterReduce >= 0 ? tr("Follow the meter (%1)").arg(tr(kMeterNames[m_meterReduce]))
+                                                               : tr("Follow the meter"))
+                                        : tr(kMeterNames[i - 1]);
+            QAction *a = smp->addAction(name);
+            a->setCheckable(true);
+            a->setChecked(i == m_samples);
+            a->setData(i);
+            sgrp->addAction(a);
+            smpActs << a;
+        }
+        smpActs[2]->setToolTip(tr("Dense traces: each pixel column at the mean of its samples"));
+        smp->setToolTipsVisible(true);
         QAction *xy = m.addAction(tr("XY (%1 = X, %2 = Y)").arg(theme::channelName(0), theme::channelName(1)));
         m.addSeparator();
         QAction *clean = m.addAction(tr("Clean view (F11)"));
@@ -210,6 +229,10 @@ WaveView::WaveView(QWidget *parent)
             s3.setValue(QStringLiteral("trace/xy"), m_xy);
             if (!m_phosphor.isNull())
                 m_phosphor.fill(Qt::transparent);
+        } else if (smpActs.contains(picked)) {
+            m_samples = picked->data().toInt();
+            m_auto[0] = m_auto[1] = AutoMean{};
+            s3.setValue(QStringLiteral("trace/samples"), m_samples);
         } else if (avgActs.contains(picked)) {
             m_avgN = picked->data().toInt();
             for (auto &a : m_avgAcc)
@@ -252,6 +275,7 @@ void WaveView::setRecord(const WaveFrame &rec)
         // Deep record: the stopped view shows it from now on. The view
         // window stays where it was (clamped into the record).
         m_frame = rec;
+        ++m_frameSeq;
         m_deep = true;
         m_devLock = false;
         if (!m_have) {
@@ -327,6 +351,41 @@ void WaveView::drawXY(QPainter &p, const Grid &g)
     p.setClipping(false);
 }
 
+void WaveView::setMeterReduction(int r)
+{
+    if (r == m_meterReduce)
+        return;
+    m_meterReduce = r;
+    if (m_samples == 0) {
+        m_auto[0] = m_auto[1] = AutoMean{};
+        m_liveDirty = true;
+        update();
+    }
+}
+
+int WaveView::reduction() const
+{
+    return m_samples ? m_samples - 1 : qMax(0, m_meterReduce);
+}
+
+bool WaveView::AutoMean::update(int noise, int band, int excursion, bool fresh)
+{
+    // Noise alone spans about two typical columns; a column reaching
+    // further than that holds a pulse the mean would hide.
+    const bool noiseOnly = band >= 2 * noise && excursion <= 2 * noise + 4;
+    if (!decided) {
+        decided = true;
+        mean = noiseOnly;
+        clean = 0;
+    } else if (fresh && !noiseOnly) {
+        mean = false;
+        clean = 0;
+    } else if (fresh && !mean && ++clean >= kCleanFrames) {
+        mean = true;
+    }
+    return mean;
+}
+
 void WaveView::setFrame(const WaveFrame &f)
 {
     // Stopped with the deep record: stopped frames still in flight carry a
@@ -374,6 +433,7 @@ void WaveView::setFrame(const WaveFrame &f)
         m_hist = RollHist{};
     }
     m_frame = use;
+    ++m_frameSeq;
     if (!m_have) {
         m_have = true;
         if (f.running)
@@ -784,6 +844,23 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
         // antialiasing. As one QPainterPath with wide AA pens it took 1.6 s
         // per frame at about 1400 columns (test run 6 "traces" readout).
         QVector<QLineF> envelope;
+        // Per column (or per bucket where buckets are wider than a pixel),
+        // volts: for Samples HD mean / Auto. PEAK buckets count at their
+        // midpoint: the meter sends no bucket mean.
+        struct ColStat { double x, lo, hi, sum; int n; double first, last; };
+        QVector<ColStat> cols;
+        auto addStat = [&cols](double x, double lo, double hi, double mid) {
+            if (!cols.isEmpty() && cols.last().x == x) {
+                ColStat &s = cols.last();
+                s.lo = qMin(s.lo, lo);
+                s.hi = qMax(s.hi, hi);
+                s.sum += mid;
+                ++s.n;
+                s.last = mid;
+            } else {
+                cols.append({x, lo, hi, mid, 1, mid, mid});
+            }
+        };
         if (cf.isPeak()) {
             // 0.18.0 WAV:POIN:MODE PEAK: each bucket carries exact [min, max]
             // volts over its stride window. Draw directly as a per-pixel-column
@@ -817,6 +894,7 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
                     // Screen y is inverted: vHi (max V) -> smaller y (top).
                     const double yTop = cy - ((cf.vHi[i] + off) / vdiv) * (g.h / 8.0);
                     const double yBot = cy - ((cf.v[i] + off) / vdiv) * (g.h / 8.0);
+                    addStat(px + 0.5, cf.v[i], cf.vHi[i], 0.5 * (cf.v[i] + cf.vHi[i]));
                     if (px != col) {
                         if (col >= 0)
                             seal(col);
@@ -833,6 +911,9 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
             } else {
                 // Wide window with >= 1 px per bucket: interpolate upper/lower
                 // envelope linearly across columns so the band stays continuous.
+                for (int i = j0; i <= j1; ++i)
+                    addStat(g.w * (cf.xorig + double(i) * cf.xinc - t0) / m_span, cf.v[i], cf.vHi[i],
+                            0.5 * (cf.v[i] + cf.vHi[i]));
                 for (int i = j0; i < j1; ++i) {
                     const double xa = g.w * (cf.xorig + double(i) * cf.xinc - t0) / m_span;
                     const double xb = g.w * (cf.xorig + double(i + 1) * cf.xinc - t0) / m_span;
@@ -892,6 +973,7 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
                 if (px > g.w)
                     break;
                 const double y = cy - ((cf.v[i] + off) / vdiv) * (g.h / 8.0);
+                addStat(px + 0.5, cf.v[i], cf.v[i], cf.v[i]);
                 if (px != col) {
                     if (col >= 0)
                         seal(col);
@@ -913,6 +995,42 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
                 const double y = cy - ((cf.v[i] + off) / vdiv) * (g.h / 8.0);
                 poly.append(QPointF(x, y));
             }
+        }
+
+        // Samples HD mean, or Auto on a noise-only frame: the column means
+        // as a line instead of the min/max band. Roll keeps its band.
+        const int red = reduction();
+        bool useMean = red == 1 && !cols.isEmpty();
+        if (red == 2 && cols.size() >= 2 && !m_frame.roll) {
+            const double key[2] = {m_span, vdiv};
+            if (m_autoKey[c][0] != key[0] || m_autoKey[c][1] != key[1]) {
+                m_auto[c] = AutoMean{}; // a new scale decides afresh
+                m_autoKey[c][0] = key[0];
+                m_autoKey[c][1] = key[1];
+            }
+            // In ADC codes, as the meter judges them.
+            QVector<int> spans;
+            spans.reserve(cols.size());
+            double lo = cols[0].lo, hi = cols[0].hi;
+            int excursion = 0;
+            for (const ColStat &s : std::as_const(cols)) {
+                spans.append(int(std::lround((s.hi - s.lo) / cf.yinc)));
+                lo = qMin(lo, s.lo);
+                hi = qMax(hi, s.hi);
+                excursion = qMax(excursion, int(std::lround((s.hi - s.lo - std::abs(s.last - s.first)) / cf.yinc)));
+            }
+            std::nth_element(spans.begin(), spans.begin() + spans.size() / 2, spans.end());
+            const bool fresh = m_autoSeq[c] != m_frameSeq;
+            m_autoSeq[c] = m_frameSeq;
+            useMean = m_auto[c].update(spans[spans.size() / 2], int(std::lround((hi - lo) / cf.yinc)), excursion,
+                                       fresh);
+        }
+        if (useMean) {
+            envelope.clear();
+            poly.clear();
+            poly.reserve(cols.size());
+            for (const ColStat &s : std::as_const(cols))
+                poly.append(QPointF(g.x + s.x, cy - ((s.sum / s.n + off) / vdiv) * (g.h / 8.0)));
         }
 
         // Glow pass then crisp pass.

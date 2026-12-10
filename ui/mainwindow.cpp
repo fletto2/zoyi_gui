@@ -574,6 +574,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     });
     connect(m_pump, &FramePump::stateChanged, this, [this](const DeviceState &s) {
         applySwap(m_channels > 1 && (s.tele.known & (1 << DeviceState::YSwap)) && s.tele.swap);
+        m_view->setMeterReduction((s.tele.known & (1 << DeviceState::YReduce)) ? s.tele.reduce : -1);
         m_view->setTrigger(s.trig.source, s.trig.level,
                            s.trig.known & (1 << DeviceState::TLev));
         setStatusTele(s.tele.srat, s.tele.mdep, s.tele.coreHz, s.tele.known);

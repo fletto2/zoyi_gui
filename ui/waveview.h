@@ -97,6 +97,8 @@ public:
     void setCursorMode(int mode);
     void setCursorChannel(int ch);
     void channelsRelabeled() { m_liveDirty = true; update(); } // theme::setChannelsSwapped
+    // The meter's Display > Samples (DISP:CONT? REDUCTION): 0 Peak, 1 HD mean, 2 Auto; -1 unknown.
+    void setMeterReduction(int r);
     void setXyAllowed(bool on) { m_xyAllowed = on; m_liveDirty = true; update(); } // false with one input (ZT702S): XY greyed out
     void resetPan() { m_runShift = 0.0; m_devLock = false; m_liveDirty = true; } // keep in sync with FramePump::start()
     int cursorMode() const { return m_curMode; }
@@ -187,6 +189,21 @@ private:
     // Extras, all persisted (trace/*).
     bool m_infinite = false;  // infinite persistence: ghosts never decay
     int m_avgN = 1;           // PC-side running average over n frames (1 = off)
+    // Samples: 0 follow the meter, 1 Peak, 2 HD mean, 3 Auto. Dense traces only (#23).
+    int m_samples = 0;
+    int m_meterReduce = -1;
+    int reduction() const;    // in force: 0 Peak, 1 HD mean, 2 Auto
+    // Auto: peaks as soon as a frame has an edge or a pulse, the mean only
+    // after kCleanFrames noise-only frames in a row.
+    struct AutoMean {
+        static constexpr int kCleanFrames = 8;
+        bool decided = false, mean = false;
+        int clean = 0;
+        bool update(int noise, int band, int excursion, bool fresh);
+    };
+    AutoMean m_auto[2];
+    quint64 m_frameSeq = 0, m_autoSeq[2] = {};
+    double m_autoKey[2][2] = {}; // span, V/div the choice was made for
     bool m_xy = false;        // XY: CH1 on X, CH2 on Y
     bool m_xyAllowed = true;  // the meter has CH2
     QVector<float> m_avgAcc[2]; // average accumulator per channel

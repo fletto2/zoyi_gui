@@ -1831,8 +1831,8 @@ const char *const kTrigCmd[DeviceState::TrigFieldCount] = {
     "TRIG:EDGE:SOUR", "TRIG:EDGE:SLOP", "TRIG:EDGE:LEV", "TRIG:SWE", "TRIG:EDGE:NREJ", "TRIG:MODE"};
 const char *const kTrigModes[5] = {"EDGE", "PULS", "RUNT", "SLOP", "VID"};
 const char *const kTeleCmd[DeviceState::TeleFieldCount] = {
-    "ACQ:SRAT", "ACQ:MDEP", "SYST:PERF", "ACQ:ROLL", "MEAS:FCNT", "MEAS:FCNT:QUAL", "DISP:SWAP"};
-// Gap between poll queries. 23 queries at 60 ms: a knob turn on the meter
+    "ACQ:SRAT", "ACQ:MDEP", "SYST:PERF", "ACQ:ROLL", "MEAS:FCNT", "MEAS:FCNT:QUAL", "DISP:SWAP", "DISP:CONT? REDUCTION"};
+// Gap between poll queries. 24 queries at 60 ms: a knob turn on the meter
 // shows within about 1.4 s.
 constexpr int kPollGapMs = 60;
 } // namespace
@@ -1850,6 +1850,9 @@ void FramePump::submitPoll(int idx, Step step, bool ahead, const QString &key)
         // OpenOSC without DISP:SWAP? (upstream's menu controls): the setting itself.
         m_client->submit(QStringLiteral("SYST:SET? \"display.swap_channels\""), cookie(step, idx), true, false, true, key,
                          ahead);
+        return;
+    } else if (idx == DeviceState::kTeleBase + DeviceState::YReduce) {
+        m_client->submit(QLatin1String(kTeleCmd[DeviceState::YReduce]), cookie(step, idx), true, false, true, key, ahead);
         return;
     } else if (idx < DeviceState::kPollCount) {
         cmd = QLatin1String(kTeleCmd[idx - DeviceState::kTeleBase]);
@@ -2079,6 +2082,15 @@ bool FramePump::applyTrigPoll(int idx, const QString &answer)
         y.swap = v;
         break;
     }
+    case DeviceState::YReduce: { // "1,\"HD mean\""
+        bool ok = false;
+        const int v = answer.section(QLatin1Char(','), 0, 0).toInt(&ok);
+        if (!ok || v < 0 || v > 2)
+            return false;
+        changed = first || v != y.reduce;
+        y.reduce = v;
+        break;
+    }
     case DeviceState::YFqual: {
         static const char *const kQual[5] = {"CLEAN", "FILTERED", "UNVERIFIED", "UNCERTAIN",
                                              "CHANGING"};
@@ -2117,6 +2129,8 @@ bool FramePump::pollServed(int idx) const
         return !m_noTrigMode;
     if (idx == DeviceState::kTeleBase + DeviceState::YSwap)
         return m_caps.done && (m_caps.data.contains(QLatin1String("SWAP")) || m_caps.data.contains(QLatin1String("CONT")));
+    if (idx == DeviceState::kTeleBase + DeviceState::YReduce)
+        return m_caps.done && m_caps.data.contains(QLatin1String("CONT"));
     return true;
 }
 
