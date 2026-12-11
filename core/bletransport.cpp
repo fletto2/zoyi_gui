@@ -1178,6 +1178,10 @@ void BleUartLink::writeChunk(const QByteArray &chunk)
 #define ZOYI_BT_PERMISSION 1
 #include <QPermissions>
 #endif
+#ifdef ZOYI_BT_PERMISSION_PLUGIN
+#include <QtPlugin>
+Q_IMPORT_PLUGIN(QDarwinBluetoothPermissionPlugin)
+#endif
 
 namespace {
 

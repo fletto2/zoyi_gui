@@ -61,6 +61,18 @@ LDFLAGS   := -mmacosx-version-min=$(MACOS_MIN) $(ARCHFLAGS) -F$(QT_FW) \
              $(if $(HAS_BT),-framework QtBluetooth) \
              -Wl,-rpath,$(QT_FW)
 
+# Qt's Bluetooth permission backend is a static plugin that qmake/CMake link in on
+# their own. Without it Qt reports Bluetooth as denied ("Missing permission").
+ifneq ($(HAS_BT),)
+BT_PERM   := $(wildcard $(QT_PLUGINS)/permissions/libqdarwinbluetoothpermission.a)
+ifeq ($(BT_PERM),)
+$(warning $(QT_PLUGINS)/permissions/libqdarwinbluetoothpermission.a not found: BLE scans will fail)
+else
+CXXFLAGS  += -DZOYI_BT_PERMISSION_PLUGIN
+LDFLAGS   += $(BT_PERM) -framework CoreBluetooth -framework Foundation
+endif
+endif
+
 SRCS := main.cpp $(wildcard core/*.cpp) $(wildcard ui/*.cpp)
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 
@@ -107,12 +119,6 @@ app: $(TARGET) Info.plist.in
 	cp packaging/zoyi_gui.icns $(APP)/Contents/Resources/zoyi_gui.icns
 	sed 's/@MACOS_MIN@/$(MACOS_MIN)/' Info.plist.in > $(APP)/Contents/Info.plist
 	PATH=/usr/bin:$$PATH $(MACDEPLOY) $(APP)
-ifneq ($(HAS_BT),)
-	# Without this plugin Qt reports Bluetooth as denied: BLE scans fail with "Missing permission".
-	mkdir -p $(APP)/Contents/PlugIns/permissions
-	cp -n $(QT_PLUGINS)/permissions/libqdarwinbluetoothpermission.dylib $(APP)/Contents/PlugIns/permissions/ || true
-	test -f $(APP)/Contents/PlugIns/permissions/libqdarwinbluetoothpermission.dylib
-endif
 	codesign --force --deep --sign - $(APP)
 
 zip: app
