@@ -1174,7 +1174,8 @@ void BleUartLink::writeChunk(const QByteArray &chunk)
 #include <QLowEnergyService>
 #include <QCoreApplication>
 #include <QPointer>
-#if QT_CONFIG(permissions)
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0) && QT_CONFIG(permissions)
+#define ZOYI_BT_PERMISSION 1
 #include <QPermissions>
 #endif
 
@@ -1187,7 +1188,7 @@ constexpr int kBleMaxChunk = 244;
 template <typename Go, typename Denied>
 void withBluetoothPermission(QObject *context, Go go, Denied denied)
 {
-#if QT_CONFIG(permissions)
+#ifdef ZOYI_BT_PERMISSION
     QBluetoothPermission permission;
     permission.setCommunicationModes(QBluetoothPermission::Access);
     switch (qApp->checkPermission(permission)) {
