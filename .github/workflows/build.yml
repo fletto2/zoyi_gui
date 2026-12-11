@@ -121,6 +121,8 @@ jobs:
           for f in build/mac/ZoyiGUI.app/Contents/MacOS/zoyi_gui build/mac/ZoyiGUI.app/Contents/Frameworks/*.framework/Versions/A/Qt*; do
             echo "$f: $(otool -l "$f" | awk '/minos/ {print $2; exit}')"
           done
+          ls -R build/mac/ZoyiGUI.app/Contents/PlugIns
+          test -f build/mac/ZoyiGUI.app/Contents/PlugIns/permissions/libqdarwinbluetoothpermission.dylib
       - name: Package
         run: cp build/mac/ZoyiGUI.zip zoyi_gui-macos.zip
       - uses: actions/upload-artifact@v6

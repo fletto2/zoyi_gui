@@ -1172,11 +1172,51 @@ void BleUartLink::writeChunk(const QByteArray &chunk)
 #include <QLowEnergyController>
 #include <QLowEnergyDescriptor>
 #include <QLowEnergyService>
+#include <QCoreApplication>
+#include <QPointer>
+#if QT_CONFIG(permissions)
+#include <QPermissions>
+#endif
 
 namespace {
 
 constexpr int kBleDefaultChunk = 20;
 constexpr int kBleMaxChunk = 244;
+
+// Runs go once Bluetooth is allowed (macOS asks the user the first time), else denied.
+template <typename Go, typename Denied>
+void withBluetoothPermission(QObject *context, Go go, Denied denied)
+{
+#if QT_CONFIG(permissions)
+    QBluetoothPermission permission;
+    permission.setCommunicationModes(QBluetoothPermission::Access);
+    switch (qApp->checkPermission(permission)) {
+    case Qt::PermissionStatus::Undetermined:
+        qApp->requestPermission(permission, context, [go, denied](const QPermission &p) {
+            if (p.status() == Qt::PermissionStatus::Granted)
+                go();
+            else
+                denied();
+        });
+        return;
+    case Qt::PermissionStatus::Denied:
+        denied();
+        return;
+    case Qt::PermissionStatus::Granted:
+        break;
+    }
+#else
+    Q_UNUSED(context);
+    Q_UNUSED(denied);
+#endif
+    go();
+}
+
+QString bluetoothDeniedText()
+{
+    return QCoreApplication::translate("BleScanner",
+        "Bluetooth is not allowed for ZOYI GUI: turn it on in System Settings > Privacy & Security > Bluetooth, then restart the app");
+}
 
 QBluetoothUuid nusServiceUuid()
 {
@@ -1265,7 +1305,9 @@ void BleScanner::start(int timeoutMs)
     if (d->agent->isActive())
         d->agent->stop();
     d->agent->setLowEnergyDiscoveryTimeout(timeoutMs);
-    d->agent->start(QBluetoothDeviceDiscoveryAgent::LowEnergyMethod);
+    withBluetoothPermission(
+        this, [this] { d->agent->start(QBluetoothDeviceDiscoveryAgent::LowEnergyMethod); },
+        [this] { emit errorOccurred(bluetoothDeniedText()); });
 }
 
 void BleScanner::stop()
@@ -1400,7 +1442,17 @@ void BleUartLink::connectTo(const QString &targetId, const QString &targetName)
                 if (err != QBluetoothDeviceDiscoveryAgent::NoError && !d->ctrl)
                     emit errorOccurred(tr("BLE scan failed: %1").arg(d->scan->errorString()));
             });
-    d->scan->start(QBluetoothDeviceDiscoveryAgent::LowEnergyMethod);
+    QPointer<QBluetoothDeviceDiscoveryAgent> scan = d->scan;
+    withBluetoothPermission(
+        this,
+        [scan] {
+            if (scan)
+                scan->start(QBluetoothDeviceDiscoveryAgent::LowEnergyMethod);
+        },
+        [this, scan] {
+            if (scan && scan == d->scan)
+                emit errorOccurred(bluetoothDeniedText());
+        });
 }
 
 void BleUartLink::Impl::connectInfo(BleUartLink *q, const QBluetoothDeviceInfo &info)

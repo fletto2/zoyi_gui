@@ -21,10 +21,12 @@ QT_BASE   := $(shell brew --prefix qtbase)
 QT_FW     := $(QT_PREFIX)/lib
 MOC       := $(QT_BASE)/share/qt/libexec/moc
 MACDEPLOY := $(QT_PREFIX)/bin/macdeployqt
+QT_PLUGINS := $(QT_PREFIX)/share/qt/plugins
 else
 QT_FW     := $(QT_DIR)/lib
 MOC       := $(QT_DIR)/libexec/moc
 MACDEPLOY := $(QT_DIR)/bin/macdeployqt
+QT_PLUGINS := $(QT_DIR)/plugins
 endif
 
 BUILD  ?= $(HOME)/Library/Caches/zoyi_gui-build
@@ -105,6 +107,12 @@ app: $(TARGET) Info.plist.in
 	cp packaging/zoyi_gui.icns $(APP)/Contents/Resources/zoyi_gui.icns
 	sed 's/@MACOS_MIN@/$(MACOS_MIN)/' Info.plist.in > $(APP)/Contents/Info.plist
 	PATH=/usr/bin:$$PATH $(MACDEPLOY) $(APP)
+ifneq ($(HAS_BT),)
+	# Without this plugin Qt reports Bluetooth as denied: BLE scans fail with "Missing permission".
+	mkdir -p $(APP)/Contents/PlugIns/permissions
+	cp -n $(QT_PLUGINS)/permissions/libqdarwinbluetoothpermission.dylib $(APP)/Contents/PlugIns/permissions/ || true
+	test -f $(APP)/Contents/PlugIns/permissions/libqdarwinbluetoothpermission.dylib
+endif
 	codesign --force --deep --sign - $(APP)
 
 zip: app
