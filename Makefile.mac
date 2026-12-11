@@ -89,7 +89,9 @@ $(BUILD)/moc_%.o: $(BUILD)/moc_%.cpp
 
 # ZoyiGUI.app: Contents/MacOS/zoyi_gui + Info.plist + the app icon, then
 # macdeployqt copies the Qt frameworks and the cocoa platform plugin in and
-# fixes the load paths.
+# fixes the load paths. macdeployqt runs `strip` by name, so /usr/bin goes first
+# on PATH for that call: a GNU binutils strip (Homebrew) corrupts the Mach-O and
+# the app is then killed with SIGKILL at launch, with no message.
 #
 # The Finder/Dock icon comes from the bundle only, never from the window icon:
 # CFBundleIconFile in the plist names this .icns, which has to be in Resources.
@@ -102,7 +104,7 @@ app: $(TARGET) Info.plist.in
 	cp $(TARGET) $(APP)/Contents/MacOS/zoyi_gui
 	cp packaging/zoyi_gui.icns $(APP)/Contents/Resources/zoyi_gui.icns
 	sed 's/@MACOS_MIN@/$(MACOS_MIN)/' Info.plist.in > $(APP)/Contents/Info.plist
-	$(MACDEPLOY) $(APP)
+	PATH=/usr/bin:$$PATH $(MACDEPLOY) $(APP)
 	codesign --force --deep --sign - $(APP)
 
 zip: app
