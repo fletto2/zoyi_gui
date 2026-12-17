@@ -117,7 +117,9 @@ app: $(TARGET) Info.plist.in
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp $(TARGET) $(APP)/Contents/MacOS/zoyi_gui
 	cp packaging/zoyi_gui.icns $(APP)/Contents/Resources/zoyi_gui.icns
-	sed 's/@MACOS_MIN@/$(MACOS_MIN)/' Info.plist.in > $(APP)/Contents/Info.plist
+	sed -e 's/@MACOS_MIN@/$(MACOS_MIN)/' \
+	  -e "s/@VERSION@/$$(sed -n 's/.*ZOYI_GUI_VERSION \"\(.*\)\".*/\1/p' core/version.h)/" \
+	  Info.plist.in > $(APP)/Contents/Info.plist
 	PATH=/usr/bin:$$PATH $(MACDEPLOY) $(APP)
 	codesign --force --deep --sign - $(APP)
 
