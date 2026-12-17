@@ -11,6 +11,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPalette>
+#include <QSettings>
 #include <QStyleFactory>
 #include <QThread>
 #include <QTimer>
@@ -158,7 +159,8 @@ namespace {
 // -mwindows swallows Qt's warnings (they go to a nonexistent console), and
 // they are exactly the evidence cross-thread and lifecycle bugs print
 // ("Timers cannot be started from another thread" et al). Mirror every
-// message to stderr and to %TEMP%\zoyi_gui-qt.log.
+// message to stderr and to %TEMP%\zoyi_gui-qt.log (macOS:
+// ~/Library/Logs/io.github.fletto2.zoyi-gui/, where uninstallers find it).
 QMutex g_msgMutex;
 
 void logMessage(QtMsgType type, const QMessageLogContext &, const QString &message)
@@ -176,7 +178,13 @@ void logMessage(QtMsgType type, const QMessageLogContext &, const QString &messa
                              .arg(QDateTime::currentDateTime()
                                       .toString(QStringLiteral("HH:mm:ss.zzz")),
                                   QLatin1String(tag), message);
-    QFile f(QDir::tempPath() + QStringLiteral("/zoyi_gui-qt.log"));
+#ifdef Q_OS_MACOS
+    const QString dir = QDir::homePath() + QStringLiteral("/Library/Logs/io.github.fletto2.zoyi-gui");
+    QDir().mkpath(dir);
+#else
+    const QString dir = QDir::tempPath();
+#endif
+    QFile f(dir + QStringLiteral("/zoyi_gui-qt.log"));
     if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
         f.write(line.toUtf8());
     std::fputs(line.toLocal8Bit().constData(), stderr);
@@ -217,6 +225,27 @@ LONG WINAPI writeCrashDump(EXCEPTION_POINTERS *info)
 }
 #endif
 
+#ifdef Q_OS_MACOS
+// Up to 0.1.28 the settings were in com.zoyi.zt703s.plist, which uninstallers
+// do not connect with the app. Move them to the plist named after the bundle ID.
+void moveOldSettings()
+{
+    QSettings old(QStringLiteral("zoyi"), QStringLiteral("zt703s"));
+    old.setFallbacksEnabled(false); // only our keys, not the system-wide ones
+    const QStringList keys = old.allKeys();
+    if (keys.isEmpty())
+        return;
+    QSettings now;
+    now.setFallbacksEnabled(false);
+    for (const QString &key : keys)
+        if (!now.contains(key))
+            now.setValue(key, old.value(key));
+    now.sync();
+    if (now.status() == QSettings::NoError)
+        old.clear();
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -237,6 +266,12 @@ int main(int argc, char **argv)
     TimingApp app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("zt703s")); // settings key, kept from the old name
     QApplication::setOrganizationName(QStringLiteral("zoyi"));
+#ifdef Q_OS_MACOS
+    // Settings in io.github.fletto2.zoyi-gui.plist, matching Info.plist.in.
+    QApplication::setApplicationName(QStringLiteral("zoyi-gui"));
+    QApplication::setOrganizationDomain(QStringLiteral("fletto2.github.io"));
+    moveOldSettings();
+#endif
     // Fusion renders every QSS rule; the native Windows and macOS styles fight them.
     QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
     QApplication::setPalette(darkPalette());
