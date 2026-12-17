@@ -83,8 +83,9 @@ Ready-made builds for Windows, macOS and Linux are on the
 - **Windows 7 and 8.1:** `zoyi_gui-windows7.zip`, a build against Qt 5.15.
   Unzip it and run `zoyi_gui-win7.exe` from the unzipped folder: the DLLs next
   to it are part of the app.
-- **macOS:** one download for Apple Silicon and Intel Macs, macOS 12 or later.
-  Unzip and move `ZoyiGUI.app` to Applications. The app is not signed with a
+- **macOS:** macOS 12 or later. Download `zoyi_gui-macos-arm64.dmg` for Apple
+  Silicon or `zoyi_gui-macos-x86_64.dmg` for Intel. Open it and drag
+  `ZoyiGUI.app` to Applications. The app is not signed with a
   paid Apple developer ID, so the first time you have to right-click it, choose
   Open, and confirm.
 - **Linux:** an AppImage for x86-64 distributions from about 2022 on (Ubuntu
@@ -263,6 +264,24 @@ The result is the folder `build/win7/zoyi_gui-win7/`.
 
     brew install qt
     make -f Makefile.mac zip
+    make -f Makefile.mac dmg
+
+The build is for this Mac's architecture. Homebrew's Qt can build only that
+one; with the official Qt (`QT_DIR`) you can also build for the other (run
+`make -f Makefile.mac clean` before changing architecture):
+
+    make -f Makefile.mac dmg QT_DIR=<Qt>/6.8.3/macos ARCHS=arm64
+    make -f Makefile.mac dmg QT_DIR=<Qt>/6.8.3/macos ARCHS=x86_64
+
+To build both DMGs (with `QT_DIR` set to the official Qt) into the folder named
+by `ZOYI_OUTPUT`:
+
+    export ZOYI_OUTPUT=<folder>
+    for a in arm64 x86_64; do
+      B="${ZOYI_OUTPUT:?}/build-$a"
+      make -f Makefile.mac dmg BUILD="$B" ARCHS=$a || break
+      cp "$B"/ZoyiGUI-*-$a.dmg "$ZOYI_OUTPUT"/
+    done
 
 **Linux** (Debian/Ubuntu package names; `qt6-connectivity-dev` is optional for direct BLE):
 
