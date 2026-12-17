@@ -54,6 +54,8 @@
 #include <QThread>
 #include <QTime>
 #include <QTimer>
+
+#include <memory>
 #include <QUrl>
 #include <QVBoxLayout>
 #ifdef ZOYI_HAS_BLUETOOTH
@@ -91,7 +93,7 @@ const char kWirelessItemData[] = "__wireless__";
 
 } // namespace
 
-MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidget *parent)
+MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, bool timing, QWidget *parent)
     : QMainWindow(parent)
     , m_verbose(verbose)
     , m_cliPort(ScpiClient::normalizeTarget(autoPort))
@@ -435,6 +437,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     m_client = new ScpiClient; // no parent: lives in m_thread
     m_pump = new FramePump;    // ditto; drives the client directly in-thread
     m_pump->setClient(m_client);
+    m_client->setTiming(timing);
     m_client->moveToThread(m_thread);
     m_pump->moveToThread(m_thread);
     connect(m_thread, &QThread::finished, m_client, &QObject::deleteLater);
@@ -467,6 +470,8 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
 
     // Frames and console notes cross back to the UI thread (queued).
     connect(m_pump, &FramePump::frame, m_view, &WaveView::setFrame);
+    if (timing)
+        startTiming();
     connect(m_pump, &FramePump::record, m_view, &WaveView::setRecord);
     connect(m_pump, &FramePump::record, m_decoder, &DecoderPanel::setRecord);
     connect(m_pump, &FramePump::stateChanged, m_decoder, &DecoderPanel::setState);
@@ -2055,4 +2060,41 @@ void MainWindow::setLinkChip(const QString &ledColor, const QString &text)
 {
     m_link->setText(QStringLiteral("<span style=\"color:%1\">&#9679;</span>  %2")
                         .arg(ledColor, text.toHtmlEscaped()));
+}
+
+void MainWindow::startTiming()
+{
+    // Frames that reached the UI thread, and how late a 10 ms timer fires (event-loop lag:
+    // painting or other UI work that holds the thread).
+    struct State {
+        QElapsedTimer clock, tick;
+        int frames = 0, ticks = 0;
+        qint64 lagSumUs = 0, lagMaxUs = 0;
+    };
+    auto st = std::make_shared<State>();
+    st->clock.start();
+    st->tick.start();
+    connect(m_pump, &FramePump::frame, this, [st](const WaveFrame &) { ++st->frames; });
+    auto *probe = new QTimer(this);
+    probe->setTimerType(Qt::PreciseTimer);
+    probe->setInterval(10);
+    connect(probe, &QTimer::timeout, this, [st] {
+        const qint64 lag = qMax<qint64>(0, st->tick.nsecsElapsed() / 1000 - 10000);
+        st->tick.restart();
+        ++st->ticks;
+        st->lagSumUs += lag;
+        st->lagMaxUs = qMax(st->lagMaxUs, lag);
+    });
+    probe->start();
+    auto *report = new QTimer(this);
+    report->setInterval(2000);
+    connect(report, &QTimer::timeout, this, [st] {
+        const double s = st->clock.nsecsElapsed() / 1e9;
+        std::fprintf(stderr, "[timing] gui %.1f s: %.1f frames/s, event-loop lag avg %.1f ms max %.1f ms\n", s,
+                     st->frames / s, st->ticks ? st->lagSumUs / 1e3 / st->ticks : 0.0, st->lagMaxUs / 1e3);
+        st->clock.restart();
+        st->frames = st->ticks = 0;
+        st->lagSumUs = st->lagMaxUs = 0;
+    });
+    report->start();
 }

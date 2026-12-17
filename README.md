@@ -126,6 +126,7 @@ You can also pass the port or wireless target on the command line to connect str
 
     zoyi_gui COM5
     zoyi_gui -v /dev/ttyACM0                  (-v also prints the SCPI traffic)
+    zoyi_gui --timing /dev/ttyACM0            (link and GUI timing on stderr every 2 s)
     zoyi_gui ws://openosc.local:5026/scpi     (Wi-Fi WebSocket, low-latency STA)
     zoyi_gui tcp://192.168.4.1:5025           (Wi-Fi raw TCP or BLE bridge)
     zoyi_gui ble://OpenOSC-1A2B3C             (Bluetooth LE direct, by name or address)

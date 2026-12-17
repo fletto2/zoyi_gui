@@ -29,6 +29,7 @@ public:
     explicit MainWindow(const QString &autoPort = QString(),
                         bool verbose = false,
                         int mcpPort = 0, // > 0: start the MCP server on it
+                        bool timing = false, // --timing: link and GUI timing summary on stderr
                         QWidget *parent = nullptr);
     ~MainWindow() override;
 
@@ -191,6 +192,7 @@ private:
     FramePump *m_pump = nullptr;
     QThread *m_thread = nullptr;
     bool m_verbose = false;
+    void startTiming(); // --timing: frames/s and event-loop lag every 2 s
     bool m_online = false;
     bool m_connecting = false; // async TCP/WebSocket connect in flight
     QString m_port;

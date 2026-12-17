@@ -4,12 +4,20 @@
 #include <QApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QHash>
+#include <QMetaEnum>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPalette>
 #include <QStyleFactory>
+#include <QThread>
+#include <QTimer>
 #include <QtPlugin>
+
+#include <algorithm>
+#include <vector>
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +32,85 @@
 
 #include "ui/mainwindow.h"
 #include "ui/theme.h"
+
+namespace {
+
+// --timing: where the GUI thread's time goes, per receiver class and event type. Self time:
+// events sent from inside an event (a paint inside a repaint request) count for themselves.
+class TimingApp : public QApplication {
+public:
+    using QApplication::QApplication;
+
+    void startTiming()
+    {
+        m_on = true;
+        m_clock.start();
+        auto *t = new QTimer(this);
+        t->setInterval(2000);
+        connect(t, &QTimer::timeout, this, [this] { report(); });
+        t->start();
+    }
+
+    bool notify(QObject *receiver, QEvent *event) override
+    {
+        if (!m_on || QThread::currentThread() != thread())
+            return QApplication::notify(receiver, event);
+        const QEvent::Type type = event->type();
+        const char *cls = receiver->metaObject()->className();
+        m_child.push_back(0);
+        QElapsedTimer t;
+        t.start();
+        const bool r = QApplication::notify(receiver, event);
+        const qint64 total = t.nsecsElapsed();
+        const qint64 self = total - m_child.back();
+        m_child.pop_back();
+        if (!m_child.empty())
+            m_child.back() += total;
+        Stat &st = m_stats[QString::fromLatin1(cls) + QLatin1Char(' ')
+                           + QString::fromLatin1(QMetaEnum::fromType<QEvent::Type>().valueToKey(type))];
+        ++st.n;
+        st.selfNs += self;
+        st.maxNs = std::max(st.maxNs, self);
+        return r;
+    }
+
+private:
+    struct Stat {
+        int n = 0;
+        qint64 selfNs = 0, maxNs = 0;
+    };
+
+    void report()
+    {
+        const double span = m_clock.nsecsElapsed() / 1e6;
+        m_clock.restart();
+        std::vector<std::pair<QString, Stat>> v;
+        for (auto it = m_stats.cbegin(); it != m_stats.cend(); ++it)
+            v.emplace_back(it.key(), it.value());
+        m_stats.clear();
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.selfNs > b.second.selfNs; });
+        qint64 all = 0;
+        for (const auto &e : v)
+            all += e.second.selfNs;
+        std::fprintf(stderr, "[timing] gui events %.1f s: %.0f%% of the GUI thread in events\n", span / 1e3,
+                     100.0 * all / 1e6 / span);
+        for (size_t i = 0; i < v.size() && i < 10; ++i) {
+            const Stat &st = v[i].second;
+            if (st.selfNs < 1000000)
+                break;
+            std::fprintf(stderr, "[timing]   %-48s %5d  self %7.1f ms (%3.0f%%)  avg %6.2f max %6.1f ms\n",
+                         v[i].first.toLocal8Bit().constData(), st.n, st.selfNs / 1e6, 100.0 * st.selfNs / 1e6 / span,
+                         st.selfNs / 1e6 / st.n, st.maxNs / 1e6);
+        }
+    }
+
+    bool m_on = false;
+    QElapsedTimer m_clock;
+    std::vector<qint64> m_child; // time spent in nested events, per level
+    QHash<QString, Stat> m_stats;
+};
+
+} // namespace
 
 // Static Qt: pull the Windows platform plugin in. It is linked first in the
 // Makefile link line; this reference is what loads it out of the archive.
@@ -147,7 +234,7 @@ int main(int argc, char **argv)
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
 #endif
-    QApplication app(argc, argv);
+    TimingApp app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("zt703s")); // settings key, kept from the old name
     QApplication::setOrganizationName(QStringLiteral("zoyi"));
     // Fusion renders every QSS rule; the native Windows and macOS styles fight them.
@@ -157,16 +244,19 @@ int main(int argc, char **argv)
     QApplication::setFont(theme::sansFont());
     app.setStyleSheet(theme::stylesheet());
 
-    // zoyi_gui [-v] [--mcp[=PORT]] [COMxx | ws://host[:5026]/scpi | tcp://host[:5025] | ble://<addr-or-name>]
-    // -v mirrors console traffic to stderr; --mcp starts the MCP server (default port 8765);
+    // zoyi_gui [-v] [--timing] [--mcp[=PORT]] [COMxx | ws://host[:5026]/scpi | tcp://host[:5025] | ble://<addr-or-name>]
+    // -v mirrors console traffic to stderr; --timing prints link and GUI timing to stderr every 2 s; --mcp starts the MCP server (default port 8765);
     // a serial port or wireless target auto-connects at startup.
     QString autoPort;
     bool verbose = false;
+    bool timing = false;
     int mcpPort = 0;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QLatin1String("-v") || arg == QLatin1String("--verbose"))
             verbose = true;
+        else if (arg == QLatin1String("--timing"))
+            timing = true;
         else if (arg == QLatin1String("--mcp"))
             mcpPort = 8765;
         else if (arg.startsWith(QLatin1String("--mcp="))) {
@@ -180,7 +270,9 @@ int main(int argc, char **argv)
             autoPort = arg;
     }
 
-    MainWindow win(autoPort, verbose, mcpPort);
+    if (timing)
+        app.startTiming();
+    MainWindow win(autoPort, verbose, mcpPort, timing);
     win.show();
     return app.exec();
 }

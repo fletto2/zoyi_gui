@@ -2,6 +2,8 @@
 
 #include <QByteArray>
 #include <QElapsedTimer>
+
+#include <map>
 #include <QObject>
 #include <QSerialPort>
 #include <QTcpSocket>
@@ -62,6 +64,9 @@ public:
     static QString makeBleTarget(const QString &id, const QString &name = QString());
     static bool parseBleTarget(const QString &target, QString &id, QString &name);
     bool isWireless() const { return m_transport != Transport::Serial; }
+    // --timing: every 2 s a per-command summary on stderr (queue wait, reply time, bytes,
+    // link idle share). Call before moveToThread.
+    void setTiming(bool on);
 
 signals:
     void opened(const QString &port);
@@ -143,7 +148,17 @@ private:
         bool fromUi = false; // UI lane (never pipelined)
         bool closeAfter = false; // commandThenClose, leaveThenClose
         qint64 writeEnd = 0; // m_wireQueued after this task's write
+        qint64 queuedUs = -1;  // --timing: enqueued (m_clock), -1 unknown
+        qint64 writtenUs = -1; // --timing: handed to the port
     };
+    struct TimingStat {
+        int n = 0, timeouts = 0;
+        qint64 waitUs = 0, waitMaxUs = 0; // enqueued -> written
+        qint64 ownUs = 0, ownMaxUs = 0;   // written (or the previous reply) -> its reply
+        qint64 bytes = 0;
+    };
+    void timingDone(const Task &t, qint64 bytes); // bytes < 0: timed out
+    void timingReport();
 
     void pump();
     bool writeTask(Task &t); // false: write failed (link problem reported)
@@ -243,5 +258,12 @@ private:
     int m_recordWaitMs = 0;  // added to m_timeoutMs for slow waveform queries in RUN
     int m_errDrain = 0;
     int m_setWaitMs = 0; // of a set written since the last query
+    bool m_timing = false;
+    QElapsedTimer m_clock;     // --timing time base
+    QTimer m_timingTimer;      // 2 s report
+    qint64 m_lastDoneUs = 0;   // the previous reply's end
+    qint64 m_replyBytes = 0;   // of the reply finishCurrent() is about to finish
+    qint64 m_periodUs = 0;     // start of the report period
+    std::map<QString, TimingStat> m_stats;
     bool m_autoErrCheck = true;
 };

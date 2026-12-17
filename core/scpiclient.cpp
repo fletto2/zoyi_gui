@@ -6,6 +6,9 @@
 #include <QUrl>
 #include <QUrlQuery>
 
+#include <algorithm>
+#include <cstdio>
+
 namespace {
 
 constexpr quint16 kDefaultTcpPort = 5025;
@@ -219,6 +222,7 @@ ScpiClient::ScpiClient(QObject *parent)
     , m_dtrTimer(this)
     , m_resyncTimer(this) // parented: it must follow moveToThread
     , m_aliveTimer(this)
+    , m_timingTimer(this)
 {
     connect(&m_port, &QSerialPort::readyRead, this, &ScpiClient::onReadyRead);
     connect(&m_port, &QSerialPort::bytesWritten, this, &ScpiClient::onBytesWritten);
@@ -1121,6 +1125,8 @@ void ScpiClient::submit(const QString &cmd, qint64 cookie, bool wantsReply,
         m_queue.push_back(std::move(t));
     else
         m_pumpQ.push_back(std::move(t));
+    if (m_timing)
+        (ahead ? m_queue.back() : m_pumpQ.back()).queuedUs = m_clock.nsecsElapsed() / 1000;
     pump();
 }
 
@@ -1160,6 +1166,8 @@ bool ScpiClient::writeTask(Task &t)
     }
     m_wireQueued += written;
     t.writeEnd = m_wireQueued;
+    if (m_timing)
+        t.writtenUs = m_clock.nsecsElapsed() / 1000;
     if (!t.wantsReply) {
         m_setWaitMs = qMax(m_setWaitMs, setWaitMs(t.cmd));
     } else if (m_setWaitMs > 0) {
@@ -1342,6 +1350,7 @@ void ScpiClient::processRx(bool gotBytes)
             emit response(cur.cookie, cur.cmd, line);
             if (cur.quiet && line == QLatin1String("NAN"))
                 drainAfterQuietNan(cur.cmd);
+            m_replyBytes = raw.size() + 1;
             finishCurrent();
         } else {
             emit traffic(QStringLiteral("<- ") + line + QStringLiteral("  (unexpected)"));
@@ -1369,6 +1378,8 @@ void ScpiClient::onTimeout()
     // Replies behind a lost one cannot be matched any more: drop them all,
     // then resync so their late answers never pair with newer tasks.
     m_resyncSlow = hasSlowQueryInFlight();
+    if (m_timing)
+        timingDone(head, -1);
     m_inflight.clear();
     m_rx.clear();
     finishSet(head);
@@ -1505,6 +1516,7 @@ bool ScpiClient::tryReadBlock()
     if (!cur.quiet)
         emit traffic(QStringLiteral("<- #%1 bytes").arg(len));
     emit rawResponse(cur.cookie, cur.cmd, data);
+    m_replyBytes = 2 + digits + len + 1;
     finishCurrent();
     return true;
 }
@@ -1549,12 +1561,83 @@ void ScpiClient::finishSet(const Task &done)
 void ScpiClient::finishCurrent()
 {
     m_timer.stop();
+    const qint64 bytes = m_replyBytes;
+    m_replyBytes = 0;
     if (!m_inflight.empty()) {
         const Task done = std::move(m_inflight.front());
         m_inflight.pop_front();
+        if (m_timing)
+            timingDone(done, bytes);
         finishSet(done);
         if (!m_inflight.empty())
             m_timer.start(taskTimeoutMs(m_inflight.front())); // the next reply's own timeout
     }
     pump();
+}
+
+void ScpiClient::setTiming(bool on)
+{
+    m_timing = on;
+    if (!on) {
+        m_timingTimer.stop();
+        return;
+    }
+    m_clock.start();
+    m_periodUs = 0;
+    m_timingTimer.setInterval(2000);
+    connect(&m_timingTimer, &QTimer::timeout, this, &ScpiClient::timingReport, Qt::UniqueConnection);
+    m_timingTimer.start();
+}
+
+void ScpiClient::timingDone(const Task &t, qint64 bytes)
+{
+    if (t.writtenUs < 0)
+        return;
+    const qint64 now = m_clock.nsecsElapsed() / 1000;
+    // Pipelined replies come in order: a reply's own time starts when the one before it ended.
+    const qint64 own = now - qMax(t.writtenUs, m_lastDoneUs);
+    const qint64 wait = t.queuedUs >= 0 ? t.writtenUs - t.queuedUs : 0;
+    m_lastDoneUs = now;
+    QString name = t.cmd.section(QLatin1Char(' '), 0, 0).toUpper();
+    if (t.isErrCheck)
+        name = QStringLiteral("SYST:ERR?");
+    TimingStat &st = m_stats[(t.fromUi ? QStringLiteral("ui   ") : QStringLiteral("pump ")) + name];
+    ++st.n;
+    if (bytes < 0) {
+        ++st.timeouts;
+        bytes = 0;
+    }
+    st.waitUs += wait;
+    st.waitMaxUs = qMax(st.waitMaxUs, wait);
+    st.ownUs += own;
+    st.ownMaxUs = qMax(st.ownMaxUs, own);
+    st.bytes += bytes;
+}
+
+void ScpiClient::timingReport()
+{
+    const qint64 now = m_clock.nsecsElapsed() / 1000;
+    const qint64 span = qMax<qint64>(1, now - m_periodUs);
+    m_periodUs = now;
+    if (m_stats.empty())
+        return;
+    qint64 busy = 0, bytes = 0;
+    for (const auto &kv : m_stats) {
+        busy += kv.second.ownUs;
+        bytes += kv.second.bytes;
+    }
+    std::fprintf(stderr,
+                 "[timing] link %.1f s: busy %d%%, %.1f KB/s, depth %d, queued ui %d pump %d\n"
+                 "[timing]   lane cmd                     n  wait avg/max ms  reply avg/max ms   KB/s\n",
+                 span / 1e6, int(std::min<qint64>(100, 100 * busy / span)), bytes * 1e3 / span, m_depth,
+                 int(m_queue.size()), int(m_pumpQ.size()));
+    for (const auto &kv : m_stats) {
+        const TimingStat &st = kv.second;
+        std::fprintf(stderr, "[timing]   %-28s %4d  %7.1f %7.1f  %7.1f %7.1f  %6.1f%s\n",
+                     kv.first.toLocal8Bit().constData(), st.n, st.waitUs / 1e3 / st.n, st.waitMaxUs / 1e3,
+                     st.ownUs / 1e3 / st.n, st.ownMaxUs / 1e3, st.bytes * 1e3 / span,
+                     st.timeouts ? QStringLiteral("  %1 timeout(s)").arg(st.timeouts).toLocal8Bit().constData()
+                                 : "");
+    }
+    m_stats.clear();
 }

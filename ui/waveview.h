@@ -1,9 +1,11 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QImage>
 #include <QPixmap>
 #include <QPoint>
 #include <QTimer>
+#include <QTransform>
 #include <QWidget>
 #include <memory>
 
@@ -35,7 +37,10 @@ class QPainter;
 // decays. So the current trace never dims or flickers between frames.
 // Grid/markers/crosshair are crisp overlays that never accumulate. Any
 // view or data-mapping change clears the ghosts so they never land in
-// the wrong place.
+// the wrong place. With persistence off there are no layers of the
+// widget's size (they cost about 10 ms a frame at 4K): the traces are
+// kept in an image of the plot only, redrawn on a new frame or view
+// change, so a repaint for an overlay only copies it.
 //
 // The view is the device: while running, the wheel steps the
 // device's TIM:SCAL (view span = 10*scal, previewed instantly). Drag pans
@@ -215,11 +220,19 @@ private:
     double m_avgKey[2][3] = {}; // per channel: xinc, xorig, scal of the accumulator
     void averageFrame(WaveFrame &f);
     void drawXY(QPainter &p, const Grid &g);
+    void paintTraces(QPainter &p, const Grid &g); // no persistence: from m_traceImg, redrawn when stale
     QPixmap m_phosphor;       // ghosts of PREVIOUS frames only, decaying
     QPixmap m_live;           // the newest frame, always full brightness
+    QImage m_spanImg;         // drawTraces' bands (SpanLayer), transparent between frames
     bool m_liveDirty = false; // view/size/mode changed: redraw m_live
     qreal m_phosDpr = 0.0;    // devicePixelRatio the layer was created with
     QTimer m_render;          // ~60 Hz render tick
+    // No persistence: the traces of the plot in device pixels, kept until the next frame or view
+    // change so that a repaint for an overlay (crosshair, cursor drag) only copies them.
+    QImage m_traceImg;
+    QTransform m_traceXf;     // logical -> m_traceImg pixels it was drawn with
+    bool m_traceDirty = true; // a new frame or view change: redraw m_traceImg
+    int m_traceY0 = 0, m_traceY1 = 0; // its rows that are not transparent
     QElapsedTimer m_decayClock; // wall time since the last phosphor decay
     QElapsedTimer m_lastFresh;  // since a new frame was drawn (ghosts still fading)
     QElapsedTimer m_lastUpdate; // since the tick last asked for a repaint

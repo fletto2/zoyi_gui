@@ -221,7 +221,12 @@ void AnalysisPlot::paintEvent(QPaintEvent *)
                 path.moveTo(pt);
             pen = true;
         }
-        p.setPen(QPen(t.color, 1.3));
+        // Cosmetic 1 px: Qt strokes an antialiased pen wider than one device pixel through
+        // its general stroker, which on a spectrum's zigzag of 511 bins takes 0.6-3.5 s a paint
+        // (1.3 px, or 1.0 px at 150-200 % scaling); 1 px takes 2-4 ms.
+        QPen tracePen(t.color, 1.0);
+        tracePen.setCosmetic(true);
+        p.setPen(tracePen);
         p.setBrush(Qt::NoBrush);
         p.drawPath(path);
     }

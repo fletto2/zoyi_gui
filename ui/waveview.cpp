@@ -32,6 +32,20 @@
 
 namespace {
 
+// Draws src of img (device pixel ratio 1) with its top left at device pixel pos of the painter's
+// deviceTransform (scale and translation only). A pixel copy: under a scaled transform Qt
+// resamples the image even at 1:1, about 5 ms more for the plot at 4K and 150 %.
+void drawDevicePixels(QPainter &p, QPoint pos, const QImage &img, const QRect &src)
+{
+    const QTransform dt = p.deviceTransform();
+    if (dt.m11() <= 0.0 || dt.m22() <= 0.0)
+        return;
+    p.save();
+    p.setWorldTransform(QTransform::fromScale(1.0 / dt.m11(), 1.0 / dt.m22()), true);
+    p.drawImage(QPointF(pos.x() - dt.dx(), pos.y() - dt.dy()), img, src);
+    p.restore();
+}
+
 // Plot margins: left CH1/CH2 markers, right trigger marker + voltage,
 // top time scale + trigger T triangle.
 constexpr int kLeft = 26, kRight = 58, kTop = 30, kBottom = 14;
@@ -66,70 +80,163 @@ QString fmtAxisTime(double t, double div)
 constexpr double kRetainPerTick = 0.40;
 constexpr double kTickMs = 1000.0 / 60.0;
 
-// A thick line as one filled outline, for an antialiased fillPath. Wide AA
-// pens on a 1000+ point polyline cost about 210 ms per frame on the Mac:
-// the stroker's round joins make a huge self-overlapping outline that the
-// rasterizer then fills (Mac port, 2026-11-20, `sample` profile, zoomed in
-// with sinc). Here the line is cut into columns `step` wide (one device
-// pixel), each column takes the min/max y of the piecewise linear line
-// within hw of it on either side, and the outline runs hw above the min
-// and hw below the max. That is the line drawn with a square brush 2*hw
-// wide, close to a round pen at these widths.
-QPolygonF thickLineBand(const QPolygonF &poly, double hw, double step)
-{
-    QPolygonF out;
-    if (poly.size() < 2 || step <= 0.0)
-        return out;
-    double xMin = poly.first().x(), xMax = xMin;
-    for (const QPointF &pt : poly) {
-        xMin = qMin(xMin, pt.x());
-        xMax = qMax(xMax, pt.x());
+// The traces as bands of device pixel columns, written straight into an image of the plot and
+// drawn with one drawImage. Wide AA pens on a 1000+ point polyline cost about 210 ms a frame on
+// the Mac (the stroker's round joins make a huge self-overlapping outline), and the outlines that
+// replaced them still went through Qt's polygon rasterizer: 30-130 ms a frame for the bands of two
+// channels at 4K, about 3700 device columns each (offscreen bench, 2026-12-16). Here a column costs
+// only the pixels it covers.
+//
+// A band is the min/max device y of the trace in each column, drawn with a square brush: each
+// column takes the extremes of its neighbours within reachL / reachR columns, then reaches hw
+// above and below them. Its top and bottom pixels are covered in part, which antialiases the
+// edges.
+//
+// Device pixels are those of the painter's deviceTransform(), which has the widget's place in
+// its window: the image's pixels then land on the screen's own, a plain copy at any scale (at
+// 150 % a child widget can sit half a device pixel off the grid of combinedTransform()).
+class SpanLayer {
+    // The mean of clamp(s, 0, 1) for s running straight from a to b.
+    static double coverBelow(double a, double b)
+    {
+        const auto g = [](double s) { return s <= 0.0 ? 0.0 : s >= 1.0 ? s - 0.5 : 0.5 * s * s; };
+        if (std::abs(b - a) < 1e-9)
+            return qBound(0.0, a, 1.0);
+        return (g(b) - g(a)) / (b - a);
     }
-    const int cols = qMax(1, int(std::ceil((xMax - xMin) / step)));
-    QVector<double> lo(cols, 1e300), hi(cols, -1e300);
-    for (int k = 1; k < poly.size(); ++k) {
-        QPointF a = poly[k - 1], b = poly[k];
-        if (a.x() > b.x())
-            std::swap(a, b);
-        const double xa = (a.x() - xMin) / step, xb = (b.x() - xMin) / step;
-        const int c0 = qBound(0, int(std::floor(xa)), cols - 1);
-        const int c1 = qBound(0, int(std::floor(xb)), cols - 1);
-        const double dx = xb - xa;
-        for (int c = c0; c <= c1; ++c) {
-            double ya = a.y(), yb = b.y();
-            if (dx > 1e-9) {
-                const double l = qMax(xa, double(c));
-                const double r = qMin(xb, double(c + 1));
-                ya = a.y() + (b.y() - a.y()) * (l - xa) / dx;
-                yb = a.y() + (b.y() - a.y()) * (r - xa) / dx;
+
+public:
+    // img: kept between frames, all transparent outside a flush. origin: the device pixel of the
+    // image's top left; size: the plot in device pixels. direct: img is the painter's own device,
+    // of that size, with origin (0, 0): the bands are written in place and flush() draws nothing.
+    SpanLayer(QImage &img, QPoint origin, QSize size, bool direct = false)
+        : m_img(img), m_origin(origin), m_direct(direct)
+    {
+        if (!direct && (m_img.size() != size || m_img.format() != QImage::Format_ARGB32_Premultiplied)) {
+            m_img = QImage(size, QImage::Format_ARGB32_Premultiplied);
+            m_img.fill(Qt::transparent);
+        }
+        m_y0 = m_all0 = m_img.height();
+        m_y1 = m_all1 = 0;
+    }
+
+    int width() const { return m_img.width(); }
+    int height() const { return m_img.height(); }
+    QPoint origin() const { return m_origin; }
+    // Rows [y0, y1) written since construction (bands and touch()), for a direct layer's owner.
+    int rowsFrom() const { return qMin(m_all0, m_y0); }
+    int rowsTo() const { return qMax(m_all1, m_y1); }
+    // Rows the painter drew into (direct): they count as written.
+    void touch(int y0, int y1)
+    {
+        m_y0 = qMin(m_y0, qMax(0, y0));
+        m_y1 = qMax(m_y1, qMin(m_img.height(), y1));
+    }
+
+    // lo/hi: per column, in device y from the image's top; empty where lo > hi. The brush
+    // reaches reachL columns to the left and reachR to the right, hw above and below.
+    void band(const QVector<double> &lo, const QVector<double> &hi, int reachL, int reachR, double hw,
+              const QColor &color)
+    {
+        const int w = m_img.width(), h = m_img.height();
+        if (w <= 0 || h <= 0)
+            return;
+        const QRgb pm = qPremultiply(color.rgba());
+        const quint32 sa = qAlpha(pm), sr = qRed(pm), sg = qGreen(pm), sb = qBlue(pm);
+        // The colour at a coverage of k/256, and source-over of it.
+        const auto source = [&](quint32 k) {
+            return (((sa * k) >> 8) << 24) | (((sr * k) >> 8) << 16) | (((sg * k) >> 8) << 8) | ((sb * k) >> 8);
+        };
+        const auto over = [](quint32 *px, quint32 src) {
+            const quint32 d = *px, inv = 255 - (src >> 24);
+            if (!d || !inv) {
+                *px = src;
+                return;
             }
-            lo[c] = qMin(lo[c], qMin(ya, yb));
-            hi[c] = qMax(hi[c], qMax(ya, yb));
+            // Premultiplied: d * (1 - a) + src, two channels per multiply.
+            const quint32 rb = (((d & 0xff00ffu) * inv) >> 8) & 0xff00ffu;
+            const quint32 ag = ((((d >> 8) & 0xff00ffu) * inv) >> 8) & 0xff00ffu;
+            *px = src + (rb | (ag << 8));
+        };
+        const quint32 full = source(256);
+        uchar *const bits = m_img.bits(); // once: scanLine() checks for a detach on every call
+        const qsizetype bpl = m_img.bytesPerLine();
+        const auto at = [&](int y, int c) { return reinterpret_cast<quint32 *>(bits + y * bpl) + c; };
+        // The band's top and bottom per column (top > bottom: empty).
+        m_top.resize(w);
+        m_bot.resize(w);
+        for (int c = 0; c < w; ++c) {
+            double l = std::numeric_limits<double>::infinity(), u = -l;
+            for (int j = qMax(0, c - reachR); j <= qMin(w - 1, c + reachL); ++j) {
+                if (lo[j] <= hi[j]) {
+                    l = qMin(l, lo[j]);
+                    u = qMax(u, hi[j]);
+                }
+            }
+            m_top[c] = l - hw;
+            m_bot[c] = u + hw;
+        }
+        const auto filled = [&](int c) { return c >= 0 && c < w && m_top[c] <= m_bot[c]; };
+        for (int c = 0; c < w; ++c) {
+            if (!filled(c))
+                continue;
+            // As the outline of a polygon through the column middles: in a column the top runs
+            // straight from halfway to the left neighbour to halfway to the right one, and so
+            // does the bottom. That smooths the steps from column to column.
+            const double tl = filled(c - 1) ? 0.5 * (m_top[c - 1] + m_top[c]) : m_top[c];
+            const double tr = filled(c + 1) ? 0.5 * (m_top[c] + m_top[c + 1]) : m_top[c];
+            const double bl = filled(c - 1) ? 0.5 * (m_bot[c - 1] + m_bot[c]) : m_bot[c];
+            const double br = filled(c + 1) ? 0.5 * (m_bot[c] + m_bot[c + 1]) : m_bot[c];
+            const double tMin = qMin(tl, tr), tMax = qMax(tl, tr), bMin = qMin(bl, br), bMax = qMax(bl, br);
+            if (bMax <= 0.0 || tMin >= h)
+                continue;
+            const int it = qMax(0, int(std::floor(tMin))), ib = qMin(h - 1, int(std::ceil(bMax)) - 1);
+            if (ib < it)
+                continue;
+            m_y0 = qMin(m_y0, it);
+            m_y1 = qMax(m_y1, ib + 1);
+            // Rows fully inside both edges.
+            const int fullFrom = int(std::ceil(tMax)), fullTo = int(std::floor(bMin)); // [fullFrom, fullTo)
+            for (int y = it; y <= ib; ++y) {
+                if (y >= fullFrom && y + 1 <= fullTo) {
+                    over(at(y, c), full);
+                    continue;
+                }
+                // Area of the row [y, y + 1) x [0, 1) below the top and above the bottom
+                // (the top is above the bottom all across, so the two add up less the row).
+                const double cov = coverBelow(y + 1 - tl, y + 1 - tr) + coverBelow(bl - y, br - y) - 1.0;
+                const quint32 k = quint32(qBound(0.0, cov, 1.0) * 256.0 + 0.5);
+                if (k)
+                    over(at(y, c), k >= 256 ? full : source(k));
+            }
         }
     }
-    // Dilate in x by hw: a running window over the neighbor columns.
-    const int r = int(std::ceil(hw / step));
-    QVector<double> dlo(cols), dhi(cols);
-    for (int c = 0; c < cols; ++c) {
-        double l = 1e300, h = -1e300;
-        for (int j = qMax(0, c - r); j <= qMin(cols - 1, c + r); ++j) {
-            l = qMin(l, lo[j]);
-            h = qMax(h, hi[j]);
+
+    // Draws the rows written since the last flush, in device pixels, and clears them. Direct:
+    // they are in place already.
+    void flush(QPainter &p)
+    {
+        if (m_y1 <= m_y0)
+            return;
+        if (!m_direct) {
+            drawDevicePixels(p, m_origin + QPoint(0, m_y0), m_img, QRect(0, m_y0, m_img.width(), m_y1 - m_y0));
+            std::memset(m_img.bits() + m_y0 * m_img.bytesPerLine(), 0,
+                        size_t(m_y1 - m_y0) * m_img.bytesPerLine());
         }
-        dlo[c] = l - hw;
-        dhi[c] = h + hw;
+        m_all0 = qMin(m_all0, m_y0);
+        m_all1 = qMax(m_all1, m_y1);
+        m_y0 = m_img.height();
+        m_y1 = 0;
     }
-    out.reserve(2 * cols + 4);
-    out.append(QPointF(xMin - hw, dlo[0]));
-    for (int c = 0; c < cols; ++c)
-        out.append(QPointF(xMin + (c + 0.5) * step, dlo[c]));
-    out.append(QPointF(xMax + hw, dlo[cols - 1]));
-    out.append(QPointF(xMax + hw, dhi[cols - 1]));
-    for (int c = cols - 1; c >= 0; --c)
-        out.append(QPointF(xMin + (c + 0.5) * step, dhi[c]));
-    out.append(QPointF(xMin - hw, dhi[0]));
-    return out;
-}
+
+private:
+    QImage &m_img;
+    QPoint m_origin;
+    bool m_direct = false;
+    QVector<double> m_top, m_bot; // band(): the band's edges per column
+    int m_y0 = 0, m_y1 = 0;       // rows written since the last flush
+    int m_all0 = 0, m_all1 = 0;   // rows flushed since construction
+};
 
 } // namespace
 
@@ -139,6 +246,8 @@ WaveView::WaveView(QWidget *parent)
 {
     setMouseTracking(true);
     setCursor(Qt::CrossCursor);
+    // paintEvent fills every pixel: no background fill by Qt before it (a pass over 8 M pixels at 4K).
+    setAttribute(Qt::WA_OpaquePaintEvent);
 
     // Trace rendering: sin(x)/x reconstruction by default (what the scope
     // itself shows), plain polyline as an option; phosphor-style intensity
@@ -858,6 +967,17 @@ void WaveView::onRenderTick()
 
 void WaveView::renderLive(bool fresh)
 {
+    if (!m_persist) {
+        // No ghosts: paintEvent draws the traces from m_traceImg, of the plot only. Two layers
+        // of the widget's size cost two clears and two blends a frame (about 10 ms at 4K).
+        m_phosphor = QPixmap();
+        m_live = QPixmap();
+        m_spanImg = QImage();
+        m_ghostsLeft = false;
+        m_traceDirty = true;
+        return;
+    }
+    m_traceImg = QImage();
     if (!ensurePhosphor())
         return;
     // The live layer still shows the previous frame drawn with the saved
@@ -909,6 +1029,23 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setClipRect(QRect(g.x, g.y, g.w, g.h));
     const double rollShift = rollActive() ? m_rollShift : 0.0;
+    // The plot in device pixels: the bands are drawn there (SpanLayer). The painter maps a
+    // logical point to dev.map(); only scale and translation (the device pixel ratio, the
+    // widget's place in its window). Drawn into the trace cache (paintEvent), the bands go
+    // straight into it.
+    const QTransform dev = p.deviceTransform();
+    const double dpr = dev.m11() > 0.0 ? dev.m11() : 1.0;
+    const QPointF devTl = dev.map(QPointF(g.x, g.y)), devBr = dev.map(QPointF(g.x + g.w, g.y + g.h));
+    const QPoint devOrigin(int(std::floor(devTl.x())), int(std::floor(devTl.y())));
+    const QSize devSize(qMax(0, int(std::ceil(devBr.x())) - devOrigin.x()),
+                        qMax(0, int(std::ceil(devBr.y())) - devOrigin.y()));
+    const bool direct = p.device() == &m_traceImg && devOrigin.isNull() && m_traceImg.size() == devSize;
+    SpanLayer spans(direct ? m_traceImg : m_spanImg, devOrigin, devSize, direct);
+    const int devW = spans.width();
+    // Logical -> the layer's device x / y.
+    const auto toDevX = [&](double x) { return dev.m11() * x + dev.dx() - devOrigin.x(); };
+    const auto toDevY = [&](double y) { return dev.m22() * y + dev.dy() - devOrigin.y(); };
+    QVector<double> colLo(devW), colHi(devW);
     for (int c = 0; c < 2; ++c) {
         // A copy (the sample vector is shared, not copied) so the roll
         // shift can move xorig for this draw only.
@@ -1170,86 +1307,65 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
                 poly.clear();
             }
         }
-        if (poly.size() >= 2) {
-            // Filled bands, not wide pens (see thickLineBand). Widths
-            // match the glow 3 px and crisp 1.6 px pens.
-            const qreal dpr = p.device() ? p.device()->devicePixelRatioF() : 1.0;
-            const double step = 1.0 / qMax<qreal>(1.0, dpr);
-            p.setPen(Qt::NoPen);
-            p.setBrush(glowC);
-            p.drawPolygon(thickLineBand(poly, 1.5, step));
-            p.setBrush(theme::channelColor(c));
-            p.drawPolygon(thickLineBand(poly, 0.8, step));
-            p.setBrush(Qt::NoBrush);
-        }
-        if (!envelope.isEmpty()) {
-            // Columns: AA off. Square caps so a flat column (yMin == yMax)
-            // still draws. Glow 3 px wide, then a 2 px core (1 px columns
-            // read thin next to the 1.6 px AA polyline).
-            // Filled rects, not pens: no stroker at all (drawLines with
-            // 2-3 px pens still cost about 20-27 ms per frame, run 9).
-            // One filled band per pass, not one fillRect per column: Qt
-            // 6.12 on macOS hands every raster fillRect to a thread pool
-            // and waits, so about 3000 small rects cost 88-108 ms per frame
-            // (Mac port, 2026-11-20, `sample` profile). Each pixel column
-            // of the band spans the union of the rects that covered it.
-            p.setRenderHint(QPainter::Antialiasing, false);
-            const int yLo = g.y - 2, yHi = g.y + g.h + 2;
-            const int bx0 = g.x - 2, cols = g.w + 6;
-            QVector<int> bt(cols), bb(cols);
-            for (int pass = 0; pass < 2; ++pass) {
-                bt.fill(INT_MAX);
-                bb.fill(INT_MIN);
-                // Glow: 3 px wide (xi-1..xi+1), top-1..bot+1. Core: 2 px
-                // wide (xi..xi+1), top-1..bot.
-                const int xFrom = pass == 0 ? -1 : 0, xTo = 1;
-                const int padBot = pass == 0 ? 2 : 1;
-                for (const QLineF &l : std::as_const(envelope)) {
-                    const int xi = int(std::floor(l.x1()));
-                    int top = int(std::floor(qMin(l.y1(), l.y2())));
-                    int bot = int(std::ceil(qMax(l.y1(), l.y2())));
-                    top = qBound(yLo, top, yHi) - 1;
-                    bot = qBound(yLo, bot, yHi) + padBot; // exclusive
-                    for (int dx = xFrom; dx <= xTo; ++dx) {
-                        const int k = xi + dx - bx0;
-                        if (k < 0 || k >= cols)
-                            continue;
-                        bt[k] = qMin(bt[k], top);
-                        bb[k] = qMax(bb[k], bot);
-                    }
+        if (poly.size() >= 2 && devW > 0) {
+            // Bands, not wide pens (see SpanLayer): per device column the min/max y of the
+            // piecewise linear line. Widths match the glow 3 px and crisp 1.6 px pens.
+            colLo.fill(std::numeric_limits<double>::infinity());
+            colHi.fill(-std::numeric_limits<double>::infinity());
+            for (int k = 1; k < poly.size(); ++k) {
+                double xa = toDevX(poly[k - 1].x()), xb = toDevX(poly[k].x());
+                double ya = toDevY(poly[k - 1].y()), yb = toDevY(poly[k].y());
+                if (xa > xb) {
+                    std::swap(xa, xb);
+                    std::swap(ya, yb);
                 }
-                // Runs of covered columns -> one polygon each: top edge
-                // left to right, bottom edge back.
-                QPainterPath band;
-                int k = 0;
-                while (k < cols) {
-                    if (bb[k] <= bt[k]) {
-                        ++k;
-                        continue;
+                if (xb < 0.0 || xa >= devW)
+                    continue;
+                const int c0 = qMax(0, int(std::floor(xa))), c1 = qMin(devW - 1, int(std::floor(xb)));
+                const double dx = xb - xa;
+                for (int col = c0; col <= c1; ++col) {
+                    double y0 = ya, y1 = yb;
+                    if (dx > 1e-9) {
+                        const double l = qMax(xa, double(col)), r = qMin(xb, double(col + 1));
+                        y0 = ya + (yb - ya) * (l - xa) / dx;
+                        y1 = ya + (yb - ya) * (r - xa) / dx;
                     }
-                    int e = k;
-                    while (e < cols && bb[e] > bt[e])
-                        ++e;
-                    QPolygonF poly2;
-                    poly2.reserve(4 * (e - k));
-                    for (int i = k; i < e; ++i) {
-                        poly2.append(QPointF(bx0 + i, bt[i]));
-                        poly2.append(QPointF(bx0 + i + 1, bt[i]));
-                    }
-                    for (int i = e - 1; i >= k; --i) {
-                        poly2.append(QPointF(bx0 + i + 1, bb[i]));
-                        poly2.append(QPointF(bx0 + i, bb[i]));
-                    }
-                    band.addPolygon(poly2);
-                    band.closeSubpath();
-                    k = e;
+                    colLo[col] = qMin(colLo[col], qMin(y0, y1));
+                    colHi[col] = qMax(colHi[col], qMax(y0, y1));
                 }
-                p.fillPath(band, pass == 0 ? glowC : theme::channelColor(c));
             }
-            p.setRenderHint(QPainter::Antialiasing, true);
+            const int rg = int(std::ceil(1.5 * dpr)), rc = int(std::ceil(0.8 * dpr));
+            spans.band(colLo, colHi, rg, rg, 1.5 * dpr, glowC);
+            spans.band(colLo, colHi, rc, rc, 0.8 * dpr, theme::channelColor(c));
         }
+        if (!envelope.isEmpty() && devW > 0) {
+            // One vertical segment per logical pixel column (x at its middle): it covers the
+            // device columns of that pixel. Glow 3 px wide (1 px more on either side), then a
+            // 2 px core (1 px columns read thin next to the 1.6 px line): 1 px more, split
+            // between the sides where the device has the pixels for it. As bands (SpanLayer):
+            // Qt's fills of these took 20-108 ms a frame (drawLines with wide pens, then
+            // fillRect per column on macOS, then a polygon per run).
+            colLo.fill(std::numeric_limits<double>::infinity());
+            colHi.fill(-std::numeric_limits<double>::infinity());
+            for (const QLineF &l : std::as_const(envelope)) {
+                const double xi = std::floor(l.x1());
+                const int c0 = qMax(0, int(std::floor(toDevX(xi))));
+                const int c1 = qMin(devW - 1, qMax(c0, int(std::ceil(toDevX(xi + 1.0))) - 1));
+                const double y0 = toDevY(qMin(l.y1(), l.y2())), y1 = toDevY(qMax(l.y1(), l.y2()));
+                for (int col = c0; col <= c1; ++col) {
+                    colLo[col] = qMin(colLo[col], y0);
+                    colHi[col] = qMax(colHi[col], y1);
+                }
+            }
+            const int rg = int(std::ceil(dpr)), rc = qMax(1, qRound(dpr));
+            spans.band(colLo, colHi, rg, rg, 1.0 * dpr, glowC);
+            spans.band(colLo, colHi, rc / 2, rc - rc / 2, 0.5 * dpr, theme::channelColor(c));
+        }
+        spans.flush(p); // under this channel's dots and the next channel
         // Real samples as dots once they are far enough apart to matter.
         if (cf.stride == 1 && pxPerSample >= 10.0) {
+            if (direct)
+                spans.touch(0, spans.height()); // the painter's own rows: all of them
             p.setPen(Qt::NoPen);
             p.setBrush(theme::channelColor(c));
             for (int i = i0; i <= i1; ++i) {
@@ -1261,6 +1377,55 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
         }
     }
     p.restore();
+    if (direct) {
+        m_traceY0 = spans.rowsFrom();
+        m_traceY1 = spans.rowsTo();
+    }
+}
+
+void WaveView::paintTraces(QPainter &p, const Grid &g)
+{
+    // The cache covers the plot in the device pixels of this painter (its deviceTransform has
+    // the widget's place in the window), so the copy below is pixel for pixel at any scale.
+    const QTransform dt = p.deviceTransform();
+    const QPointF tl = dt.map(QPointF(g.x, g.y)), br = dt.map(QPointF(g.x + g.w, g.y + g.h));
+    const QPoint o(int(std::floor(tl.x())), int(std::floor(tl.y())));
+    const QSize size(int(std::ceil(br.x())) - o.x(), int(std::ceil(br.y())) - o.y());
+    if (size.width() <= 0 || size.height() <= 0 || dt.m11() <= 0.0 || dt.m22() <= 0.0)
+        return;
+    const QTransform toCache(dt.m11(), 0.0, 0.0, dt.m22(), dt.dx() - o.x(), dt.dy() - o.y());
+    if (m_traceImg.size() != size) {
+        m_traceImg = QImage(size, QImage::Format_ARGB32_Premultiplied);
+        m_traceImg.fill(Qt::transparent);
+        m_traceY0 = m_traceY1 = 0;
+        m_traceDirty = true;
+    }
+    if (m_traceDirty || m_traceXf != toCache) {
+        QElapsedTimer drawClock;
+        drawClock.start();
+        if (m_traceY1 > m_traceY0)
+            std::memset(m_traceImg.bits() + m_traceY0 * m_traceImg.bytesPerLine(), 0,
+                        size_t(m_traceY1 - m_traceY0) * m_traceImg.bytesPerLine());
+        // All rows, unless drawTraces writes the bands in place and says which (it does when
+        // the cache is its painter's device at the origin; see SpanLayer).
+        m_traceY0 = 0;
+        m_traceY1 = size.height();
+        // At the device's pixel ratio (drawTraces reads it from the device), shifted onto the
+        // device's pixel grid.
+        m_traceImg.setDevicePixelRatio(dt.m11());
+        QPainter cp(&m_traceImg);
+        cp.setWorldTransform(QTransform::fromTranslate(toCache.dx() / dt.m11(), toCache.dy() / dt.m22()));
+        drawTraces(cp, g);
+        cp.end();
+        m_traceImg.setDevicePixelRatio(1.0);
+        m_traceXf = toCache;
+        m_traceDirty = false;
+        m_lastDrawMs = drawClock.nsecsElapsed() / 1e6;
+    }
+    if (m_traceY1 <= m_traceY0)
+        return;
+    drawDevicePixels(p, o + QPoint(0, m_traceY0), m_traceImg,
+                     QRect(0, m_traceY0, size.width(), m_traceY1 - m_traceY0));
 }
 
 void WaveView::paintEvent(QPaintEvent *event)
@@ -1318,10 +1483,22 @@ void WaveView::paintEvent(QPaintEvent *event)
     // Traces come from the persistence layer (see class comment): crisp
     // antialiased curves with a 60-fps-wall-clock intensity ghost.
     // Everything else on screen is a non-accumulating overlay.
-    if (!m_phosphor.isNull())
-        p.drawPixmap(0, 0, m_phosphor);
-    if (!m_live.isNull())
-        p.drawPixmap(0, 0, m_live);
+    if (m_persist) {
+        if (!m_phosphor.isNull())
+            p.drawPixmap(0, 0, m_phosphor);
+        if (!m_live.isNull())
+            p.drawPixmap(0, 0, m_live);
+    } else if (m_xy && m_xyAllowed) {
+        // No persistence, XY: drawn here (its message needs the widget's fonts).
+        QElapsedTimer drawClock;
+        drawClock.start();
+        p.save();
+        drawXY(p, g);
+        p.restore();
+        m_lastDrawMs = drawClock.nsecsElapsed() / 1e6;
+    } else {
+        paintTraces(p, g); // no persistence: no layers (see renderLive)
+    }
     drawDecode(p, g);
 
     QFont tagFont(theme::monoFamily());
