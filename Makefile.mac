@@ -4,6 +4,8 @@
 #   make -f Makefile.mac            build the binary
 #   make -f Makefile.mac app        build ZoyiGUI.app (macdeployqt bundles Qt)
 #   make -f Makefile.mac zip        ZoyiGUI.zip, ready to hand out
+#   make -f Makefile.mac dmg        ZoyiGUI-<version>-<arch>.dmg with CHANGES.txt
+#                                   (clean first when changing ARCHS)
 #
 # BUILD defaults to a folder under ~/Library/Caches. Override with BUILD=<dir>.
 #
@@ -32,6 +34,11 @@ endif
 BUILD  ?= $(HOME)/Library/Caches/zoyi_gui-build
 TARGET := $(BUILD)/zoyi_gui
 APP    := $(BUILD)/ZoyiGUI.app
+VERSION  = $(shell sed -n 's/.*ZOYI_GUI_VERSION "\(.*\)".*/\1/p' core/version.h)
+# Named after what is inside the app, so read once the app is built.
+BIN_ARCHS = $(shell lipo -archs $(APP)/Contents/MacOS/zoyi_gui)
+DMG_ARCH = $(if $(word 2,$(BIN_ARCHS)),universal,$(BIN_ARCHS))
+DMG      = $(BUILD)/ZoyiGUI-$(VERSION)-$(DMG_ARCH).dmg
 
 # Qt headers come through the frameworks. The C++ headers come from the SDK, not
 # the Command Line Tools folder, which can hold a stale copy.
@@ -45,8 +52,12 @@ SDK       := $(shell xcrun --show-sdk-path)
 # The oldest macOS every bundled Qt framework runs on (the highest of their
 # LC_BUILD_VERSION minos), so the app states it instead of failing to load.
 MACOS_MIN := $(or $(shell for f in $(QT_MODS); do otool -l $(QT_FW)/$$f.framework/$$f | awk '/minos/ {print $$2; exit}'; done | sort -t. -k1,1n -k2,2n | tail -1),12.0)
-# ARCHS="arm64 x86_64" builds one binary for Apple Silicon and Intel Macs (official Qt is universal).
+# Without ARCHS the build is for this Mac's own architecture. ARCHS=x86_64 (or
+# arm64) builds for the other one, which needs the official Qt (it has both).
 ARCHS     ?=
+ifeq ($(strip $(ARCHS)),)
+ARCHS     := $(shell uname -m)
+endif
 ARCHFLAGS := $(foreach a,$(ARCHS),-arch $(a))
 CXX       := clang++
 CXXFLAGS  := -std=c++17 -O2 -g -Wall -Wextra -mmacosx-version-min=$(MACOS_MIN) $(ARCHFLAGS) \
@@ -113,6 +124,8 @@ $(BUILD)/moc_%.o: $(BUILD)/moc_%.cpp
 # zoyi_gui.svg via a 16..512pt iconset and iconutil -c icns), so building needs
 # no SVG rasterizer.
 app: $(TARGET) Info.plist.in
+	@for a in $(ARCHS); do lipo $(TARGET) -verify_arch $$a || { \
+	  echo "The build in $(BUILD) is not $(ARCHS): run make -f Makefile.mac clean first"; exit 1; }; done
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp $(TARGET) $(APP)/Contents/MacOS/zoyi_gui
@@ -121,11 +134,38 @@ app: $(TARGET) Info.plist.in
 	  -e "s/@VERSION@/$$(sed -n 's/.*ZOYI_GUI_VERSION \"\(.*\)\".*/\1/p' core/version.h)/" \
 	  Info.plist.in > $(APP)/Contents/Info.plist
 	PATH=/usr/bin:$$PATH $(MACDEPLOY) $(APP)
+ifeq ($(words $(ARCHS)),1)
+	# Official Qt is universal: drop the other architecture before signing.
+	find $(APP) -type f | while read -r f; do \
+	  if lipo -archs "$$f" 2>/dev/null | grep -q ' '; then lipo "$$f" -thin $(ARCHS) -output "$$f" || exit 1; fi; \
+	done
+endif
 	codesign --force --deep --sign - $(APP)
 
 zip: app
 	cd $(BUILD) && rm -f ZoyiGUI.zip && ditto -c -k --keepParent --norsrc ZoyiGUI.app ZoyiGUI.zip
 	@echo $(BUILD)/ZoyiGUI.zip
+
+# Disk image: the app, an Applications shortcut, the commits since the previous
+# release tag, and the app icon on the mounted volume.
+dmg: app
+	rm -rf $(BUILD)/dmg $(BUILD)/dmg-rw.dmg
+	mkdir -p $(BUILD)/dmg
+	tag=$$(git describe --tags --abbrev=0 --match 'v*' HEAD^) || { \
+	  echo "No release tag: git fetch https://github.com/fletto2/zoyi_gui.git --tags"; exit 1; }; \
+	{ echo "Changes since $$tag"; echo; git log --no-merges --date=short --pretty='%h %ad %s' $$tag..HEAD; } > $(BUILD)/dmg/CHANGES.txt
+	ditto $(APP) $(BUILD)/dmg/ZoyiGUI.app
+	ln -s /Applications $(BUILD)/dmg/Applications
+	cp packaging/zoyi_gui.icns $(BUILD)/dmg/.VolumeIcon.icns
+	hdiutil create -quiet -volname ZoyiGUI -fs HFS+ -format UDRW -srcfolder $(BUILD)/dmg $(BUILD)/dmg-rw.dmg
+	hdiutil attach -quiet -nobrowse -mountpoint $(BUILD)/dmg-mnt $(BUILD)/dmg-rw.dmg
+	xcrun SetFile -a C $(BUILD)/dmg-mnt
+	hdiutil detach -quiet $(BUILD)/dmg-mnt
+	hdiutil convert -quiet -ov -format UDZO -o $(DMG) $(BUILD)/dmg-rw.dmg
+	rm -rf $(BUILD)/dmg $(BUILD)/dmg-rw.dmg
+	# Finder icon of the .dmg file itself; kept on this Mac, lost in a download.
+	osascript -l JavaScript -e 'ObjC.import("AppKit"); $$.NSWorkspace.sharedWorkspace.setIconForFileOptions($$.NSImage.alloc.initWithContentsOfFile("packaging/zoyi_gui.icns"), "$(DMG)", 0)' | grep -q true
+	@echo $(DMG)
 
 # Unit tests of the protocol decoders: plain C++17, no Qt needed.
 DECODE_SRCS := $(wildcard core/decode*.cpp)
@@ -154,4 +194,4 @@ clean:
 # Moc objects get a .d too: see the note in Makefile.
 -include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
 
-.PHONY: all app zip clean test test-asan
+.PHONY: all app zip dmg clean test test-asan
