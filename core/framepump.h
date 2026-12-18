@@ -332,6 +332,7 @@ private:
     qint64 m_frames = 0;
     // State model.
     DeviceState m_state;
+    int m_sweepBeforeArm = -1; // SING makes the meter's sweep Single: Run puts this one back (#34)
     DeviceCaps m_caps;
     int m_capGot = 0;
     bool m_capSeen = false; // SYST:CAP? was answered

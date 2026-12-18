@@ -185,6 +185,7 @@ void FramePump::start()
     // A missing query answers NAN and pushes -113: *CLS clears those so a
     // later SYST:ERR? check does not report them against a user command.
     m_state = DeviceState{};
+    m_sweepBeforeArm = -1;
     m_caps = DeviceCaps{};
     m_capSeen = false;
     m_capAsks = 0;
@@ -1881,6 +1882,14 @@ void FramePump::runStop(bool run)
         return;
     // Unquiet: echoed in the console with its SYST:ERR? check. The status
     // query after it is the barrier that restarts the cycle (onStatus).
+    static const char *const kSweeps[3] = {"AUTO", "NORM", "SING"};
+    const TriggerState &t = m_state.trig;
+    const bool single = !(t.known & (1 << DeviceState::TSwe)) || t.sweep == 2; // not changed on the meter since
+    if (run && m_sweepBeforeArm >= 0 && single) // Arm left the sweep on Single: the sweep the user had
+        m_client->submit(QStringLiteral("TRIG:SWE %1").arg(QLatin1String(kSweeps[m_sweepBeforeArm])), 0, false,
+                         false, false, QString(), true);
+    if (run)
+        m_sweepBeforeArm = -1;
     m_client->submit(run ? QStringLiteral("RUN") : QStringLiteral("STOP"), 0, false,
                      false, false, QString(), true);
     m_client->submit(QStringLiteral("TRIG:STAT?"), cookie(SRun, 0), true, false, true,
@@ -1891,6 +1900,9 @@ void FramePump::arm()
 {
     if (!m_active || !m_client)
         return;
+    const TriggerState &t = m_state.trig;
+    if ((t.known & (1 << DeviceState::TSwe)) && t.sweep != 2) // armed again while Single: keep the first
+        m_sweepBeforeArm = t.sweep;
     m_client->submit(QStringLiteral("SING"), 0, false, false, false, QString(), true);
     m_client->submit(QStringLiteral("TRIG:STAT?"), cookie(SRun, 0), true, false, true,
                      QString(), true);
@@ -2305,6 +2317,7 @@ void FramePump::setTriggerValue(int field, double value)
     }
     case DeviceState::TSwe: {
         static const char *const kSwe[3] = {"AUTO", "NORM", "SING"};
+        m_sweepBeforeArm = -1; // the user's own choice
         arg = QLatin1String(kSwe[qBound(0, int(value), 2)]);
         break;
     }
