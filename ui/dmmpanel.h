@@ -47,6 +47,7 @@ private:
     void applyRanges(const QString &text);
     void toggleLog(bool on);
     QString unitFor(int fn) const;
+    double shown(int fn, double v, bool difference) const;
 
     QTimer *m_timer = nullptr;
     int m_tick = 0;

@@ -99,6 +99,16 @@ public:
         m_windowMs = ms;
         update();
     }
+    // Scale labels: value * factor + offset (temperature in deg F), without an SI prefix if plain.
+    void setLabels(double factor, double offset, bool plain)
+    {
+        if (factor == m_factor && offset == m_offset && plain == m_plain)
+            return;
+        m_factor = factor;
+        m_offset = offset;
+        m_plain = plain;
+        update();
+    }
 
 protected:
     void paintEvent(QPaintEvent *) override
@@ -190,11 +200,16 @@ protected:
             p.setBrush(Qt::NoBrush);
         }
         p.setPen(QColor(QStringLiteral("#94a3b8")));
-        QString pre;
-        const QString hiT = siText(hi, &pre) + QLatin1Char(' ') + pre;
-        const QString loT = siText(lo, &pre) + QLatin1Char(' ') + pre;
-        p.drawText(4, 14, hiT);
-        p.drawText(4, height() - 4, loT);
+        const auto label = [&](double v) {
+            v = v * m_factor + m_offset;
+            if (m_plain)
+                return QString::number(v, 'f', 2);
+            QString pre;
+            const QString t = siText(v, &pre);
+            return t + QLatin1Char(' ') + pre;
+        };
+        p.drawText(4, 14, label(hi));
+        p.drawText(4, height() - 4, label(lo));
     }
 
 private:
@@ -210,6 +225,8 @@ private:
     QVector<qint64> m_t;
     QVector<double> m_v;
     qint64 m_windowMs = 5LL * 60 * 1000;
+    double m_factor = 1.0, m_offset = 0.0;
+    bool m_plain = false;
 };
 
 DmmPanel::DmmPanel(QWidget *parent)
@@ -414,8 +431,11 @@ void DmmPanel::poll()
     if (!m_active)
         return;
     emit wantRequest(TRes, QStringLiteral("SYST:DMM:RES?"), false);
-    if ((m_tick++ & 3) == 0)
+    if ((m_tick++ & 3) == 0) {
         emit wantRequest(TStat, QStringLiteral("SYST:DMM:STAT?"), false);
+        if (m_fn == 12) // the unit can change on the meter too
+            emit wantRequest(TUnit, QStringLiteral("SYST:DMM:TEMP:UNIT?"), false);
+    }
 }
 
 void DmmPanel::set(const QString &cmd)
@@ -424,6 +444,12 @@ void DmmPanel::set(const QString &cmd)
         return;
     emit wantSet(m_prefixed && !cmd.startsWith(QLatin1String("SYST:")) ? QStringLiteral("DMM:") + cmd : cmd);
     emit wantRequest(TRes, QStringLiteral("SYST:DMM:RES?"), false);
+}
+
+// The meter reports deg C whatever its display unit; a difference (REL) takes no offset.
+double DmmPanel::shown(int fn, double v, bool difference) const
+{
+    return fn == 12 && m_tunit->currentIndex() ? v * 1.8 + (difference ? 0.0 : 32.0) : v;
 }
 
 QString DmmPanel::unitFor(int fn) const
@@ -484,7 +510,10 @@ void DmmPanel::applyResult(const QString &text)
     m_func->setText(fn >= 0 && fn < kFnCount ? QString::fromLatin1(kFns[fn].label).toUpper()
                                              : tr("UNKNOWN FUNCTION"));
 
-    const double v = p.at(1).toDouble(&ok);
+    const double raw = p.at(1).toDouble(&ok);
+    const bool rel = p.at(8).toInt() != 0;
+    const double v = shown(fn, raw, rel);
+    m_trend->setLabels(shown(fn, 1.0, true), shown(fn, 0.0, rel), fn == 12);
     const int health = p.at(2).toInt();
     const QString unit = unitFor(fn);
     double logged = std::numeric_limits<double>::quiet_NaN();
@@ -517,7 +546,6 @@ void DmmPanel::applyResult(const QString &text)
     const int rIdx = p.at(5).toInt();
     const int autoR = p.at(6).toInt();
     const bool hold = p.at(7).toInt() != 0;
-    const bool rel = p.at(8).toInt() != 0;
     {
         const QSignalBlocker b1(m_auto), b2(m_hold), b3(m_rel), b4(m_range);
         m_auto->setChecked(autoR == 1);
@@ -550,7 +578,7 @@ void DmmPanel::applyResult(const QString &text)
     const unsigned long seq = p.at(9).toULong();
     if (seq != m_lastSeq) {
         m_lastSeq = seq;
-        m_trend->push(logged);
+        m_trend->push(std::isfinite(logged) ? raw : logged); // deg C: the labels convert
         if (m_logFile.isOpen()) {
             m_logOut << QDateTime::currentDateTime().toString(Qt::ISODateWithMs) << ','
                      << (fn >= 0 && fn < kFnCount ? kFns[fn].label : "?") << ','
@@ -581,7 +609,7 @@ void DmmPanel::applyStats(const QString &text)
         if (!ok || !std::isfinite(v))
             return QStringLiteral("--");
         if (m_fn == 12)
-            return QString::number(v, 'f', 1) + QLatin1Char(' ') + unit;
+            return QString::number(shown(m_fn, v, m_rel->isChecked()), 'f', 1) + QLatin1Char(' ') + unit;
         QString pre;
         return siText(v, &pre) + QLatin1Char(' ') + pre + unit;
     };
