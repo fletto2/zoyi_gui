@@ -177,7 +177,7 @@ GenPanel::GenPanel(QWidget *parent)
     note->setWordWrap(true);
     root->addWidget(note);
     root->addStretch(1);
-    setGenerator(QString());
+    setGenerator(DeviceCaps{});
 }
 
 void GenPanel::setActive(bool on)
@@ -188,9 +188,11 @@ void GenPanel::setActive(bool on)
         readAll();
 }
 
-void GenPanel::setGenerator(const QString &gen, const QString &model)
+void GenPanel::setGenerator(const DeviceCaps &caps)
 {
-    m_pinMax = model.startsWith(QLatin1String("ZT")) ? 5e6 : 10e6;
+    const QString &gen = caps.gen;
+    m_pinMax = caps.model.startsWith(QLatin1String("ZT")) ? 5e6 : 10e6;
+    m_genFreq = caps.genFreq;
     m_pin = gen == QLatin1String("PIN");
     m_awg = gen == QLatin1String("AWG");
     const QStringList served = m_pin ? QStringList{QStringLiteral("SQU")}
@@ -213,6 +215,25 @@ void GenPanel::setGenerator(const QString &gen, const QString &model)
     for (const AwgRow &r : m_awgRows) {
         r.box->setVisible(m_awg);
         m_form->labelForField(r.box)->setVisible(m_awg);
+        // Without GENLEV and GENOFF: hantek2xx2-fw before OpenOSC Panel's contract, SOUR:VOLT the peak.
+        const QSignalBlocker b(r.box);
+        if (r.tag == TAmpl) {
+            const bool pp = caps.genLevMax > 0.0;
+            const double offMax = caps.genOffMax > 0.0 ? caps.genOffMax : 2.5;
+            r.box->setRange(pp ? caps.genLevMin : 0.0, pp ? caps.genLevMax : 2.5);
+            r.box->setSingleStep(pp && caps.genLevStep > 0.0 ? qMax(caps.genLevStep, 0.01) : 0.01);
+            r.box->setSuffix(pp ? QStringLiteral(" Vpp") : QStringLiteral(" V"));
+            r.box->setToolTip(pp ? tr("Peak to peak. Half of it and the offset together reach %1 V at most")
+                                       .arg(offMax)
+                                 : tr("Peak: 1 V is 2 Vpp. Amplitude and offset together reach 2.5 V at most"));
+        } else if (r.tag == TOffs) {
+            const bool own = caps.genOffMax > caps.genOffMin;
+            r.box->setRange(own ? caps.genOffMin : -2.5, own ? caps.genOffMax : 2.5);
+            r.box->setToolTip(caps.genLevMax > 0.0
+                                  ? tr("DC offset. Half of the amplitude and the offset together reach %1 V at most")
+                                        .arg(own ? caps.genOffMax : 2.5)
+                                  : tr("DC offset. Amplitude and offset together reach 2.5 V at most"));
+        }
     }
     readAll(); // the page may have been read before SYST:CAP? answered
 }
@@ -221,14 +242,20 @@ void GenPanel::setGenerator(const QString &gen, const QString &model)
 // ZT702S has; a Hantek refuses it (-222).
 void GenPanel::updateFreqRange()
 {
+    double lo = m_awg ? 1.0 : m_pin ? 0.1 : 0.001;
     double hi = m_pin ? m_pinMax : 10e6;
-    if (m_awg) {
-        const QString shape = QString::fromLatin1(kShapes[qBound(0, m_shape->currentIndex(), kShapeCount - 1)]);
+    const QString shape = QString::fromLatin1(kShapes[qBound(0, m_shape->currentIndex(), kShapeCount - 1)]);
+    if (m_awg)
         hi = shape == QLatin1String("SIN") ? 25e6 : shape == QLatin1String("RAMP") ? 1e6
              : shape == QLatin1String("TRAP") ? 5e6 : 10e6;
+    // GENF= lists the waveforms of OpenOSC Panel's list; others (TRAP) keep the values above.
+    const auto f = m_genFreq.constFind(m_pin ? QStringLiteral("SQU") : shape);
+    if (f != m_genFreq.constEnd()) {
+        lo = f->first;
+        hi = f->second;
     }
     const QSignalBlocker b(m_freq);
-    m_freq->setRange(m_awg ? 1.0 : m_pin ? 0.1 : 0.001, hi);
+    m_freq->setRange(lo, hi);
 }
 
 void GenPanel::readAll()

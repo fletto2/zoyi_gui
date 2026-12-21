@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QList>
+#include <QMap>
+#include <QPair>
 #include <QMetaType>
 #include <QString>
 #include <QStringList>
@@ -102,6 +104,10 @@ struct DeviceCaps {
     bool seqFirst = false;  // DATA=FRAM: WAV:SEQ? answers at once, also when there is no new frame
     bool keepsLink = false; // DATA=FRAM: one session for every mode, without SYST:PAR
     bool counter = true;    // MEAS:FCNT? and SYST:PERF?; not with DATA=FRAM
+    // OpenOSC Panel's keys of the generator: lowest..highest:step, the frequencies by waveform.
+    double genLevMin = 0.0, genLevMax = 0.0, genLevStep = 0.0; // GENLEV=, V peak-to-peak of SOUR:VOLT
+    double genOffMin = 0.0, genOffMax = 0.0;                   // GENOFF=, V
+    QMap<QString, QPair<double, double>> genFreq;              // GENF=SIN:1..2.5e7;..., Hz
     bool done = false;
     // The 1-2-5 steps from scalMin to scalMax.
     QList<double> timebases() const
@@ -122,6 +128,20 @@ struct DeviceCaps {
         cap = t.contains(QLatin1Char('=')); // a stray line or NAN is not an answer
         if (!cap)
             return;
+        // "lo..hi" or "lo..hi:step"
+        const auto range = [](const QString &v, double &lo, double &hi, double *step) {
+            bool okLo = false, okHi = false;
+            const double l = v.section(QLatin1String(".."), 0, 0).toDouble(&okLo);
+            const QString rest = v.section(QLatin1String(".."), 1);
+            const double h = rest.section(QLatin1Char(':'), 0, 0).toDouble(&okHi);
+            if (!okLo || !okHi || h <= l)
+                return false;
+            lo = l;
+            hi = h;
+            if (step)
+                *step = rest.section(QLatin1Char(':'), 1).toDouble();
+            return true;
+        };
         const auto numbers = [](const QString &list) {
             QList<double> out;
             for (const QString &v : list.split(QLatin1Char(';')))
@@ -173,6 +193,16 @@ struct DeviceCaps {
                 remote = value == QLatin1String("1");
             else if (key == QLatin1String("TRIGREC"))
                 trigFixed = value == QLatin1String("FIXED");
+            else if (key == QLatin1String("GENLEV"))
+                range(value, genLevMin, genLevMax, &genLevStep);
+            else if (key == QLatin1String("GENOFF"))
+                range(value, genOffMin, genOffMax, nullptr);
+            else if (key == QLatin1String("GENF"))
+                for (const QString &item : value.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+                    double lo = 0.0, hi = 0.0;
+                    if (range(item.section(QLatin1Char(':'), 1), lo, hi, nullptr))
+                        genFreq.insert(item.section(QLatin1Char(':'), 0, 0), {lo, hi});
+                }
         }
         spec = data.contains(QLatin1String("SPEC"));
         bode = data.contains(QLatin1String("BODE"));
@@ -184,6 +214,10 @@ struct DeviceCaps {
             peak = true;
         }
         seqFirst = keepsLink = data.contains(QLatin1String("FRAM"));
+        // hantek2xx2-fw answers OpenOSC Panel's ROLL=<s/div> without MODE since its
+        // commit 5e9e86a; its roll is still on by ACQ:ROLL alone.
+        if (seqFirst)
+            rollMode = true;
         counter = !seqFirst;
         if (data.contains(QLatin1String("ENV")))
             env = true;

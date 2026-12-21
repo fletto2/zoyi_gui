@@ -258,6 +258,13 @@ private:
     int m_shownSeq = -1;   // its capture
     int m_sentSeq = -1;    // the last capture that came as a block
     bool m_reread = false; // this cycle reads the held capture
+    // The capture read last is still taken (hantek2xx2-fw at 100 ms/div and slower, and its roll
+    // until it is full): its parts keep its number, so the same number can have more points.
+    bool m_growing = false;
+    QElapsedTimer m_growClock; // since that read
+    static constexpr int kGrowMs = 250; // the firmware reads a part four times a second
+    static constexpr double kPartsFrom = 0.1; // s/div from which a capture comes in parts
+    void setGrowing(bool growing);
     bool captureShown(int seq) const;
     int m_points = 4000;
     bool m_chOn[2] = {true, true};

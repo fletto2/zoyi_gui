@@ -160,6 +160,7 @@ void FramePump::start()
     m_sour = 0;
     m_seq = -1;
     m_shownSeq = m_sentSeq = -1;
+    m_growing = false;
     m_reread = false;
     m_newSeqClock.invalidate();
     m_preCache[0].clear();
@@ -356,14 +357,22 @@ double FramePump::recordStart(double preT0, int count, double xinc)
     // 2026-11-20), which put the screen window about 113 us past
     // the trigger and left the plot blank. A record start of exactly 0
     // with POS above 0 cannot hold the trigger at POS%, so derive it.
-    if (m_pos <= 0.0 || count <= 0 || xinc <= 0.0 || std::abs(preT0) > 0.5 * xinc)
+    // TRIGREC=FIXED (hantek2xx2-fw): x origin 0 is a capture without a trigger, of the
+    // auto sweep. Placed as a triggered one, whatever TRIG:POS (the place on the screen) is:
+    // the trigger in the middle of the record, and from 100 ms/div on where the firmware
+    // begins a capture (Settings::pre() in its fpga.rs): what is left of the trigger on its
+    // screen of 12 divisions and 0.32 of a division more, 0.4 to 15.32 divisions.
+    if ((m_pos <= 0.0 && !m_caps.trigFixed) || count <= 0 || xinc <= 0.0 || std::abs(preT0) > 0.5 * xinc)
         return preT0;
     if (!m_xorigFallbackLogged) {
         m_xorigFallbackLogged = true;
-        emit info(QStringLiteral(". PRE xorig 0 at POS %1%, record start taken from POS")
-                      .arg(m_pos, 0, 'f', 1));
+        emit info(m_caps.trigFixed ? QStringLiteral(". PRE xorig 0: no trigger, record start as of a triggered capture")
+                                   : QStringLiteral(". PRE xorig 0 at POS %1%, record start taken from POS")
+                                         .arg(m_pos, 0, 'f', 1));
     }
-    return -(m_pos / 100.0) * double(count) * xinc;
+    if (m_caps.trigFixed && m_scal >= kPartsFrom * (1.0 - 1e-6))
+        return -qBound(0.4, m_pos / 10.0 + 1.32, 15.32) * m_scal;
+    return -(m_caps.trigFixed ? 0.5 : m_pos / 100.0) * double(count) * xinc;
 }
 
 void FramePump::computeScreenWindow()
@@ -860,10 +869,13 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
             return;
         }
         const bool waited = m_nanSkips > 0;
-        if (m_nanSkips > 1)
-            emit info(QStringLiteral(". seq NAN run ended, %1 frames skipped")
-                          .arg(m_nanSkips));
-        m_nanSkips = 0;
+        // A capture that grows is asked again: its NAN answers are one run, which a frame ends.
+        if (!(m_caps.seqFirst && m_growing && seq == m_seq)) {
+            if (m_nanSkips > 1)
+                emit info(QStringLiteral(". seq NAN run ended, %1 frames skipped")
+                              .arg(m_nanSkips));
+            m_nanSkips = 0;
+        }
         if (seq != m_seq) {
             if (m_running
                 && (waited || (m_newSeqClock.isValid() && m_newSeqClock.elapsed() >= 500)))
@@ -872,13 +884,16 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
         }
         m_seq = seq;
         if (m_rolling) {
+            m_growClock.restart();
             // The record length changes every SNAP: read it first.
             m_client->submit(QStringLiteral("WAV:POIN 0"), 0, false, false, true);
             m_client->submit(QStringLiteral("WAV:PRE?"), cookie(SRollN, 0), true, false, true);
             m_winPoin = 0;
         } else if (m_caps.seqFirst) {
             m_fetchKey = fetchKey();
-            m_reread = m_running && seq == m_sentSeq;
+            m_growClock.restart(); // a capture that grows is asked again kGrowMs from now
+            // One that grows comes again as a block: WAV:FRAM? sends its new points (hantek2xx2-fw).
+            m_reread = m_running && seq == m_sentSeq && !m_growing;
             if (m_reread) {
                 m_preCache[0].clear();
                 m_preCache[1].clear();
@@ -1063,6 +1078,8 @@ bool FramePump::captureShown(int seq) const
 {
     if (seq != m_seq)
         return false;
+    if (m_growing && m_growClock.isValid() && m_growClock.elapsed() >= kGrowMs)
+        return false; // more points of it may have come
     if (m_rolling)
         return true;
     const FetchKey now = fetchKey();
@@ -1081,6 +1098,12 @@ bool FramePump::rolling() const
            && (m_caps.rollMode || autoSweep);
 }
 
+void FramePump::setGrowing(bool growing)
+{
+    m_growing = growing;
+    m_growClock.restart();
+}
+
 void FramePump::readRoll(const QString &pre)
 {
     // probe_2d: with POIN 0, PRE? count is the samples so far (grows from
@@ -1095,6 +1118,9 @@ void FramePump::readRoll(const QString &pre)
     }
     m_baseInt = xinc;
     m_recN = count;
+    // Without ACQ:MDEP? yet, the first line of the frame tells it.
+    if (m_state.tele.known & (1 << DeviceState::YMdep))
+        setGrowing(m_caps.trigFixed && count < m_state.tele.mdep);
     // Plus kRollMarginS of older samples: the view draws the trace a fetch
     // interval late and slides it left between frames (smooth scroll), so
     // the left edge needs data from before the screen.
@@ -1230,6 +1256,11 @@ void FramePump::handleFrameBlock(const QByteArray &data)
     if (data.isEmpty()) {
         m_shownSeq = m_seq; // no points in this window: not asked for again
         m_shownKey = m_fetchKey;
+        // ... unless a slow capture gets them later: hantek2xx2-fw answers NAN, without an
+        // error, while the capture has no point at WAV:STAR yet.
+        // That NAN comes at once, and is no reason to read the setup again.
+        const bool parts = m_caps.trigFixed && m_running && m_scal >= kPartsFrom * (1.0 - 1e-6);
+        setGrowing(parts);
         if (!m_rolling) {
             const bool fast = m_cycleStopwatch.elapsed() < 250;
             if (m_nanSkips++ == 0)
@@ -1238,7 +1269,7 @@ void FramePump::handleFrameBlock(const QByteArray &data)
             // WAV:FRAM? failed immediately: typically -222 because the
             // record shrank (CH2 toggled, timebase/depth changed on meter)
             // or -230 because no channel is enabled. Re-read disp + record.
-            if (fast && (m_nanSkips == 1 || m_nanSkips % 10 == 0)) {
+            if (fast && !parts && (m_nanSkips == 1 || m_nanSkips % 10 == 0)) {
                 resyncSetup();
                 return;
             }
@@ -1255,6 +1286,18 @@ void FramePump::handleFrameBlock(const QByteArray &data)
             emit info(err);
         m_retry.start();
         return;
+    }
+    // OpenOSC Panel's first line: <sequence>,<channels>,<samples>,<interval>,<record>.
+    // OpenOSC sends the first two only.
+    {
+        const QList<QByteArray> hdr = data.left(qMax(0, int(data.indexOf('\n')))).trimmed().split(',');
+        bool okS = false, okR = false;
+        const int samples = hdr.size() >= 5 ? hdr.at(2).toInt(&okS) : 0;
+        const int record = hdr.size() >= 5 ? hdr.at(4).toInt(&okR) : 0;
+        if (okS && okR)
+            setGrowing(samples < record);
+        else if (!m_rolling)
+            setGrowing(false);
     }
 
     if (!m_rolling) {

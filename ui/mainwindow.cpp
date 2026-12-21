@@ -1536,7 +1536,7 @@ void MainWindow::applyBoard(const DeviceCaps &caps)
     m_view->setCaps(caps);
     m_meas->setChannels(channels);
     m_view->setXyAllowed(channels > 1);
-    m_gen->setGenerator(caps.gen, caps.model);
+    m_gen->setGenerator(caps);
     m_decoder->setChannels(channels);
     m_analysis->setBodeReason(channels < 2 ? tr("Bode needs a sine generator and CH2: the ZT702S has neither") : QString());
 }
