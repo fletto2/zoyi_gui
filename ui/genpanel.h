@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/devicestate.h"
+
 #include <QFrame>
 
 class QComboBox;
@@ -25,8 +27,9 @@ public:
 
     void setActive(bool on);
     // SYST:CAP? GEN=: PIN is a square at a fixed level, without the DAC level rows.
-    // AWG: volts, ramp symmetry and the trapezoid in place of the DAC rows.
-    void setGenerator(const QString &gen, const QString &model = QString());
+    // AWG: volts, ramp symmetry and the trapezoid in place of the DAC rows. GENLEV=, GENOFF= and
+    // GENF= (OpenOSC Panel's) set the ranges: with GENLEV the amplitude is peak-to-peak.
+    void setGenerator(const DeviceCaps &caps);
     void onReply(int tag, const QString &text);
 
 signals:
@@ -45,6 +48,7 @@ private:
     bool m_pin = false;
     bool m_awg = false;
     double m_pinMax = 10e6; // GEN=PIN: 5 MHz on the ZT702S
+    QMap<QString, QPair<double, double>> m_genFreq; // GENF=: Hz by SOUR:FUNC
     struct AwgRow {
         int tag;
         const char *cmd;
