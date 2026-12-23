@@ -30,6 +30,7 @@ public slots:
     void setState(const DeviceState &s);
     void setOnline(bool online);
     void setCollapsed(bool collapsed);
+    void setOnRight(bool right); // arrows and button side follow the window edge
     void setCursorReadout(int mode, double tA, double tB, double vA, double vB, int ch);
     void relabelChannels(); // theme::setChannelsSwapped: names, colors and card order
     void setCaps(const DeviceCaps &caps); // inputs, V/div and probe steps, GND, bandwidth limit, both slopes
@@ -118,6 +119,8 @@ private:
     SumTrig m_sumTrig;
     QLabel *m_sumCur = nullptr;
     bool m_collapsed = false;
+    bool m_right = false;
+    void updateToggle();
 
     Card m_card[2];
     DeviceState m_state;

@@ -209,6 +209,9 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, bool 
                                 "Disconnect and quit turn off one this app turned on (never one found on), but a "
                                 "dropped link or a busy meter can leave it on. "
                                 "Takes effect on the next connect."));
+        m_rightAct = menu->addAction(tr("Controls on the right"));
+        m_rightAct->setCheckable(true);
+        m_rightAct->setToolTip(tr("Put the channel and trigger controls on the right side of the window"));
         menu->addSeparator();
         m_mcpAct = menu->addAction(tr("MCP server"));
         m_mcpAct->setCheckable(true);
@@ -662,8 +665,20 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, bool 
             m_leftDock->setFixedWidth(w);
             resizeDocks({m_leftDock}, {w}, Qt::Horizontal);
         };
+        auto placeControls = [this, syncLeftWidth](bool right) {
+            addDockWidget(right ? Qt::RightDockWidgetArea : Qt::LeftDockWidgetArea, m_leftDock, Qt::Horizontal);
+            m_controls->setOnRight(right);
+            syncLeftWidth(m_controls->isCollapsed());
+        };
+        const bool right = s.value(QStringLiteral("ui/controlsRight"), false).toBool();
+        m_rightAct->setChecked(right);
+        connect(m_rightAct, &QAction::toggled, this, [placeControls](bool on) {
+            QSettings().setValue(QStringLiteral("ui/controlsRight"), on);
+            placeControls(on);
+        });
         const bool collapsed = s.value(QStringLiteral("ui/controlsCollapsed"), false).toBool();
         m_controls->setCollapsed(collapsed);
+        if (right || dockWidgetArea(m_leftDock) != Qt::LeftDockWidgetArea) placeControls(right);
         syncLeftWidth(collapsed);
         connect(m_controls, &ControlDock::collapsedChanged, this, [syncLeftWidth](bool c) {
             QSettings().setValue(QStringLiteral("ui/controlsCollapsed"), c);

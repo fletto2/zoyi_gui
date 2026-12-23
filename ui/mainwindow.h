@@ -114,6 +114,7 @@ private:
     int m_channels = 2;                // SYST:CAP? CHAN= (1 on the ZT702S)
     class QAction *m_autoReAct = nullptr;
     class QAction *m_parAct = nullptr; // SYST:PAR ON: mode changes keep the link (OpenOSC 0.22.10+)
+    class QAction *m_rightAct = nullptr; // channel/trigger dock on the right edge
     class QAction *m_allPortsAct = nullptr; // list every serial port, not only ZOYI meters
     class QAction *m_wirelessAct = nullptr; // OpenOSC ESP32-C3 Wireless Module (TCP / WebSocket)
     bool m_parallel = false;  // SYST:PAR? answered 1 on this link

@@ -329,9 +329,24 @@ void ControlDock::setCollapsed(bool collapsed)
     m_fullBox->setVisible(!collapsed);
     m_sumBox->setVisible(collapsed);
     setFixedWidth(collapsed ? 148 : 272);
-    m_toggleBtn->setText(collapsed ? QStringLiteral("\u00BB ") + tr("Controls")
-                                   : QStringLiteral("\u00AB ") + tr("Controls"));
+    updateToggle();
     emit collapsedChanged(collapsed);
+}
+
+void ControlDock::setOnRight(bool right)
+{
+    m_right = right;
+    if (auto *lay = qobject_cast<QBoxLayout *>(layout()))
+        lay->setAlignment(m_toggleBtn, right ? Qt::AlignRight : Qt::AlignLeft);
+    updateToggle();
+}
+
+void ControlDock::updateToggle()
+{
+    // The arrow points where the panel goes: toward the window edge to collapse.
+    const bool leftward = m_collapsed == m_right;
+    m_toggleBtn->setText(leftward ? QStringLiteral("\u00AB ") + tr("Controls")
+                                  : QStringLiteral("\u00BB ") + tr("Controls"));
 }
 
 bool ControlDock::eventFilter(QObject *o, QEvent *e)
