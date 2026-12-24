@@ -246,6 +246,11 @@ All five are free and run on Windows.
 On a phone or tablet, neilthomas147's [experimental Android port](https://github.com/neilthomas147/zoyi_gui/tree/android/android)
 of zoyi_gui shows the live scope over USB-C (tested on a ZT703S). Its bugs go to
 [its own issues](https://github.com/neilthomas147/zoyi_gui/issues).
+smokkelaar's [OpenOSC Android](https://github.com/smokkelaar/openosc-android)
+is a separate native app (scope, DMM, generator and Bode) that connects over
+USB-C, or over Wi-Fi or Bluetooth LE with the Wireless Module. It is
+experimental too; report its problems in
+[its issues](https://github.com/smokkelaar/openosc-android/issues).
 
 ## Building
 
